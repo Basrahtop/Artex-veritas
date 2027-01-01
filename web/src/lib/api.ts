@@ -93,11 +93,16 @@ import type {
   SecurityRole,
   SecuritySource,
   SecurityUser,
+  AuditCacheStats,
+  BenchmarkAggregate,
   BinArtifact,
   CompliancePostureReport,
+  DeltaPlan,
   ExecutionProofRecord,
   IntelChunk,
   IntelCitationAudit,
+  WitnessRunRecord,
+  WitnessSummary,
   IntelDocument,
   IntelTimeline,
   IntelTimelineEvent,
@@ -1658,4 +1663,33 @@ export const api = {
       body,
     ),
   analysisExecutionProofMarkdownUrl: (id: number) => `/api/v1/security/analysis/proofs/${id}?format=markdown`,
+  analysisCacheStats: () =>
+    get<{ stats: AuditCacheStats; max_benchmark_trials: number }>("/v1/security/analysis/cache/stats"),
+  analysisCachePlanDelta: (body: {
+    repo_dir: string;
+    mode: "incremental" | "benchmark";
+    trial_index?: number;
+    model: string;
+    reasoning_effort?: string;
+  }) => post<DeltaPlan>("/v1/security/analysis/cache/plan", body),
+  analysisBenchmarks: (projectName?: string, model?: string) => {
+    const sp = new URLSearchParams();
+    if (projectName) sp.set("project_name", projectName);
+    if (model) sp.set("model", model);
+    const qs = sp.toString() ? `?${sp}` : "";
+    return get<{ aggregates: BenchmarkAggregate[]; max_benchmark_trials: number }>(
+      `/v1/security/analysis/benchmarks${qs}`,
+    );
+  },
+  analysisWitnessRuns: (limit = 50) =>
+    get<{ runs: WitnessRunRecord[]; summary: WitnessSummary }>(`/v1/security/analysis/witness?limit=${limit}`),
+  analysisRunWitness: (body: {
+    repo_dir: string;
+    finding_ref?: string;
+    finding_title?: string;
+    target_file_path?: string;
+    test_file_path: string;
+    test_code: string;
+    unified_diff?: string;
+  }) => post<WitnessRunRecord>("/v1/security/analysis/witness/run", body),
 };

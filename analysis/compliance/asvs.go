@@ -88,9 +88,10 @@ var cweCatalog = map[string]CWEEntry{
 
 // IssueInput is the minimal normalized finding view evaluated for compliance.
 type IssueInput struct {
-	CWE          string
-	Severity     string
-	TriageStatus string
+	CWE            string
+	Severity       string
+	TriageStatus   string
+	WitnessVerdict string // optional: CONFIRMED | VERIFIED_FIXED | DISMISSED_MITIGATED | NEEDS_REVIEW
 }
 
 // ArtifactInput is the minimal binary hardening snapshot for compliance.
@@ -215,7 +216,8 @@ func EvaluatePosture(in PostureInput) *PostureReport {
 
 	for _, iss := range in.Issues {
 		st := strings.ToLower(strings.TrimSpace(iss.TriageStatus))
-		if st == "false_positive" || st == "patched" {
+		wv := strings.ToUpper(strings.TrimSpace(iss.WitnessVerdict))
+		if st == "false_positive" || st == "patched" || wv == "DISMISSED_MITIGATED" || wv == "VERIFIED_FIXED" {
 			continue
 		}
 		activeIssues++

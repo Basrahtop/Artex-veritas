@@ -9,11 +9,13 @@ import (
 	"strings"
 
 	"github.com/Autumn-27/artex/analysis/binforensics"
+	"github.com/Autumn-27/artex/analysis/cache"
 	"github.com/Autumn-27/artex/analysis/compliance"
 	"github.com/Autumn-27/artex/analysis/intelqa"
 	"github.com/Autumn-27/artex/analysis/patch"
 	"github.com/Autumn-27/artex/analysis/proof"
 	"github.com/Autumn-27/artex/analysis/sast"
+	"github.com/Autumn-27/artex/analysis/witness"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/security/audit"
 )
@@ -67,6 +69,16 @@ func (s *Server) registerAnalysisRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/security/analysis/proofs", s.analysisListExecutionProofs)
 	mux.HandleFunc("POST /api/v1/security/analysis/proofs/generate", s.analysisGenerateExecutionProof)
 	mux.HandleFunc("GET /api/v1/security/analysis/proofs/{id}", s.analysisGetExecutionProof)
+
+	// Incremental Content-Hash Audit Cache & Multi-Trial Benchmarks (1..3 runs)
+	mux.HandleFunc("GET /api/v1/security/analysis/cache/stats", s.analysisCacheStats)
+	mux.HandleFunc("POST /api/v1/security/analysis/cache/plan", s.analysisCachePlanDelta)
+	mux.HandleFunc("GET /api/v1/security/analysis/benchmarks", s.analysisListBenchmarks)
+	mux.HandleFunc("POST /api/v1/security/analysis/benchmarks", s.analysisSaveBenchmarkTrial)
+
+	// Safe Defensive Witness Test Verification (Red -> Green False-Positive Filter)
+	mux.HandleFunc("GET /api/v1/security/analysis/witness", s.analysisListWitnessRuns)
+	mux.HandleFunc("POST /api/v1/security/analysis/witness/run", s.analysisRunWitness)
 }
 
 func (s *Server) auditAnalysisEvent(r *http.Request, module, action string, attrs map[string]any) {
@@ -981,29 +993,42 @@ func (s *Server) buildExecutionProofFromDB(ctx context.Context, pg *db.DB, proje
 		chainCount = ver.Checked
 	}
 
+	// Summarize recorded defensive witness runs so Execution Proofs show true-positive rates.
+	witnessRecs, _ := pg.ListWitnessRuns(200)
+	witnessRaw := make([]witness.WitnessResult, 0, len(witnessRecs))
+	for _, wr := range witnessRecs {
+		witnessRaw = append(witnessRaw, wr.Result)
+	}
+	wSum := witness.SummarizeWitnessResults(witnessRaw)
+
 	resolvedDir := s.resolveAnalysisPath(repoDir)
 	return proof.BuildExecutionProof(ctx, proof.ProofInput{
-		ProjectName:          projectName,
-		RepoDir:              resolvedDir,
-		SourceFilesAudited:   filesAudited,
-		InstalledAnalyzers:   installedAnalyzers,
-		ExecutedAnalyzers:    executedAnalyzers,
-		SASTScanCount:        len(scans),
-		SASTIssueCount:       len(issues),
-		BinArtifactCount:     len(artifacts),
-		PatchCandidates:      patchProofs,
-		PatchRunCount:        patchRuns,
-		IntelDocCount:        len(intelDocs),
-		IntelTimelineCount:   len(intelTimelines),
-		SBOMCount:            len(sboms),
-		SBOMComponentCount:   sbomCompCount,
-		ComplianceScore:      posture.OverallScore,
-		ComplianceGate:       posture.Gate.Verdict,
-		ComplianceReportHash: posture.ReportSHA256,
-		AuditChainEventCount: chainCount,
-		AuditChainVerified:   chainVerified,
-		Findings:             claims,
-		Models:               models,
+		ProjectName:            projectName,
+		RepoDir:                resolvedDir,
+		SourceFilesAudited:     filesAudited,
+		InstalledAnalyzers:     installedAnalyzers,
+		ExecutedAnalyzers:      executedAnalyzers,
+		SASTScanCount:          len(scans),
+		SASTIssueCount:         len(issues),
+		BinArtifactCount:       len(artifacts),
+		PatchCandidates:        patchProofs,
+		PatchRunCount:          patchRuns,
+		IntelDocCount:          len(intelDocs),
+		IntelTimelineCount:     len(intelTimelines),
+		SBOMCount:              len(sboms),
+		SBOMComponentCount:     sbomCompCount,
+		ComplianceScore:        posture.OverallScore,
+		ComplianceGate:         posture.Gate.Verdict,
+		ComplianceReportHash:   posture.ReportSHA256,
+		AuditChainEventCount:   chainCount,
+		AuditChainVerified:     chainVerified,
+		WitnessEvaluated:       wSum.TotalEvaluated,
+		WitnessConfirmed:       wSum.ConfirmedCount,
+		WitnessVerifiedFixed:   wSum.VerifiedFixedCount,
+		WitnessDismissed:       wSum.DismissedCount,
+		WitnessTruePositivePct: wSum.TruePositiveRatePct,
+		Findings:               claims,
+		Models:                 models,
 	}), nil
 }
 
@@ -1090,3 +1115,192 @@ func (s *Server) analysisGetExecutionProof(w http.ResponseWriter, r *http.Reques
 		"digest_verified": proof.VerifyProofDigest(&rec.Report),
 	})
 }
+
+// ---- Incremental Cache & 1..3 Trial Benchmark handlers ----
+
+func (s *Server) analysisCacheStats(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	st, err := pg.GetAuditCacheStats()
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"stats": st, "max_benchmark_trials": cache.MaxBenchmarkTrials})
+}
+
+func (s *Server) analysisCachePlanDelta(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	var req cache.DeltaPlanRequest
+	if err := decode(r, &req); err != nil {
+		writeErr(w, 400, "bad json: "+err.Error())
+		return
+	}
+	req.RepoDir = s.resolveAnalysisPath(req.RepoDir)
+	plan, err := cache.PlanDeltaAudit(r.Context(), req, func(_ context.Context, keys []string) (map[string]cache.CachedFileRecord, error) {
+		return pg.LookupAuditFileCache(keys)
+	})
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	s.auditAnalysisEvent(r, "cache", "plan_delta", map[string]any{
+		"mode":        plan.Mode,
+		"trial_index": plan.TrialIndex,
+		"model":       plan.Model,
+		"total_files": plan.TotalFiles,
+		"cache_hits":  plan.HitCount,
+		"misses":      plan.MissCount,
+	})
+	writeJSON(w, 200, plan)
+}
+
+func (s *Server) analysisListBenchmarks(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	q := r.URL.Query()
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	recs, err := pg.ListBenchmarkTrials(q.Get("project_name"), q.Get("model"), limit)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	// Group trials by (project_name, repo_commit_sha, model, reasoning_effort) for 1..3 trial averages.
+	type groupKey struct{ proj, sha, model, effort string }
+	grouped := map[groupKey][]cache.BenchmarkTrialMetrics{}
+	var order []groupKey
+	for _, rec := range recs {
+		k := groupKey{rec.Metrics.ProjectName, rec.Metrics.RepoCommitSHA, rec.Metrics.Model, rec.Metrics.ReasoningEffort}
+		if _, ok := grouped[k]; !ok {
+			order = append(order, k)
+		}
+		grouped[k] = append(grouped[k], rec.Metrics)
+	}
+	aggregates := make([]*cache.BenchmarkAggregate, 0, len(order))
+	for _, k := range order {
+		if agg, aerr := cache.AggregateBenchmarkTrials(grouped[k]); aerr == nil {
+			aggregates = append(aggregates, agg)
+		}
+	}
+	writeJSON(w, 200, map[string]any{
+		"trials":               recs,
+		"aggregates":           aggregates,
+		"max_benchmark_trials": cache.MaxBenchmarkTrials,
+	})
+}
+
+func (s *Server) analysisSaveBenchmarkTrial(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	var tr cache.BenchmarkTrialMetrics
+	if err := decode(r, &tr); err != nil {
+		writeErr(w, 400, "bad json: "+err.Error())
+		return
+	}
+	rec, err := pg.SaveBenchmarkTrial(tr, securityActor(r))
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	s.auditAnalysisEvent(r, "benchmark", "save_trial", map[string]any{
+		"project":     tr.ProjectName,
+		"model":       tr.Model,
+		"trial_index": tr.TrialIndex,
+		"findings":    tr.FindingsCount,
+		"cost_usd":    tr.CostUSD,
+	})
+	writeJSON(w, 201, rec)
+}
+
+// ---- Safe Defensive Witness Verification handlers ----
+
+func (s *Server) analysisListWitnessRuns(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	recs, err := pg.ListWitnessRuns(limit)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	raw := make([]witness.WitnessResult, 0, len(recs))
+	for _, rec := range recs {
+		raw = append(raw, rec.Result)
+	}
+	writeJSON(w, 200, map[string]any{
+		"runs":    recs,
+		"summary": witness.SummarizeWitnessResults(raw),
+	})
+}
+
+func (s *Server) analysisRunWitness(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	var req struct {
+		SASTIssueID    *int64   `json:"sast_issue_id"`
+		RepoDir        string   `json:"repo_dir"`
+		FindingRef     string   `json:"finding_ref"`
+		FindingTitle   string   `json:"finding_title"`
+		TargetFilePath string   `json:"target_file_path"`
+		TestFilePath   string   `json:"test_file_path"`
+		TestCode       string   `json:"test_code"`
+		UnifiedDiff    string   `json:"unified_diff"`
+		TestArgv       []string `json:"test_argv"`
+	}
+	if err := decode(r, &req); err != nil {
+		writeErr(w, 400, "bad json: "+err.Error())
+		return
+	}
+	res, err := witness.RunWitness(r.Context(), witness.WitnessRequest{
+		RepoDir:        s.resolveAnalysisPath(req.RepoDir),
+		FindingRef:     req.FindingRef,
+		FindingTitle:   req.FindingTitle,
+		TargetFilePath: req.TargetFilePath,
+		TestFilePath:   req.TestFilePath,
+		TestCode:       req.TestCode,
+		UnifiedDiff:    req.UnifiedDiff,
+		TestArgv:       req.TestArgv,
+	})
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	actor := securityActor(r)
+	rec, err := pg.SaveWitnessRun(req.SASTIssueID, res, actor)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	// Automatically sync linked SAST issue triage when witness proves a finding or dismisses a false positive.
+	if req.SASTIssueID != nil && *req.SASTIssueID > 0 {
+		switch res.Verdict {
+		case witness.VerdictConfirmed, witness.VerdictPatchIneffective:
+			_, _ = pg.UpdateSASTIssueTriage(*req.SASTIssueID, "confirmed", "Witness confirmed ("+res.WitnessSHA256[:12]+"): "+res.VerdictReason, actor, "")
+		case witness.VerdictDismissedMitigated:
+			_, _ = pg.UpdateSASTIssueTriage(*req.SASTIssueID, "false_positive", "Witness dismissed ("+res.WitnessSHA256[:12]+"): "+res.VerdictReason, actor, "")
+		case witness.VerdictVerifiedFixed:
+			_, _ = pg.UpdateSASTIssueTriage(*req.SASTIssueID, "patched", "Witness verified fixed ("+res.WitnessSHA256[:12]+"): "+res.VerdictReason, actor, "")
+		}
+	}
+	s.auditAnalysisEvent(r, "witness", "run_witness", map[string]any{
+		"witness_id":     rec.ID,
+		"verdict":        res.Verdict,
+		"witness_sha256": res.WitnessSHA256,
+		"ecosystem":      res.Ecosystem,
+	})
+	writeJSON(w, 201, rec)
+}
+

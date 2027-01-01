@@ -2367,6 +2367,11 @@ export interface ExecutionProofReport {
     grounding_pct: number;
     ungrounded_items?: string[];
   };
+  witness_evaluated?: number;
+  witness_confirmed?: number;
+  witness_verified_fixed?: number;
+  witness_dismissed?: number;
+  witness_true_positive_pct?: number;
   audit_chain_event_count: number;
   audit_chain_verified: boolean;
   manual_checks: string[];
@@ -2389,4 +2394,83 @@ export interface ExecutionProofRecord {
   created_at: string;
 }
 
+export interface AuditCacheStats {
+  incremental_entries: number;
+  benchmark_entries: number;
+  distinct_models: number;
+  total_cached_cost_usd: number;
+}
 
+export interface DeltaPlan {
+  repo_dir: string;
+  git_branch?: string;
+  git_commit_sha?: string;
+  mode: "incremental" | "benchmark";
+  namespace: string;
+  trial_index: number;
+  model: string;
+  reasoning_effort: string;
+  total_files: number;
+  hit_count: number;
+  miss_count: number;
+  cache_hit_rate_pct: number;
+  llm_calls_avoided: number;
+  planned_at: string;
+}
+
+export interface BenchmarkMetricStats {
+  mean: number;
+  std_dev: number;
+  min: number;
+  max: number;
+}
+
+export interface BenchmarkAggregate {
+  project_name: string;
+  repo_commit_sha?: string;
+  provider: string;
+  model: string;
+  reasoning_effort?: string;
+  trial_count: number;
+  max_trials_allowed: number;
+  findings: BenchmarkMetricStats;
+  high_findings: BenchmarkMetricStats;
+  grounded_pct: BenchmarkMetricStats;
+  witness_confirmed_pct: BenchmarkMetricStats;
+  patch_pass_rate_pct: BenchmarkMetricStats;
+  cost_usd: BenchmarkMetricStats;
+  cost_per_finding_usd: BenchmarkMetricStats;
+  aggregate_sha256: string;
+}
+
+export interface WitnessSummary {
+  total_evaluated: number;
+  confirmed_count: number;
+  verified_fixed_count: number;
+  patch_ineffective_count: number;
+  dismissed_count: number;
+  needs_review_count: number;
+  true_positive_rate_pct: number;
+}
+
+export interface WitnessRunRecord {
+  id: number;
+  sast_issue_id?: number;
+  result: {
+    finding_ref?: string;
+    finding_title?: string;
+    target_file_path?: string;
+    test_file_path: string;
+    ecosystem: string;
+    git_commit_sha?: string;
+    verdict: "CONFIRMED" | "DISMISSED_MITIGATED" | "VERIFIED_FIXED" | "PATCH_INEFFECTIVE" | "NEEDS_REVIEW";
+    verdict_reason: string;
+    base_passed: boolean;
+    patch_applied: boolean;
+    patched_passed: boolean;
+    duration_ms: number;
+    witness_sha256: string;
+  };
+  created_by: string;
+  created_at: string;
+}

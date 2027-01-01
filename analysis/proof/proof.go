@@ -120,28 +120,38 @@ type ProofInput struct {
 	ComplianceScore      int                `json:"compliance_score"`
 	ComplianceGate       string             `json:"compliance_gate,omitempty"`
 	ComplianceReportHash string             `json:"compliance_report_sha256,omitempty"`
-	AuditChainEventCount int                `json:"audit_chain_event_count"`
-	AuditChainVerified   bool               `json:"audit_chain_verified"`
-	Findings             []FindingClaim     `json:"findings,omitempty"`
-	Models               []ModelTelemetry   `json:"models,omitempty"`
+	AuditChainEventCount   int                `json:"audit_chain_event_count"`
+	AuditChainVerified     bool               `json:"audit_chain_verified"`
+	WitnessEvaluated       int                `json:"witness_evaluated,omitempty"`
+	WitnessConfirmed       int                `json:"witness_confirmed,omitempty"`
+	WitnessVerifiedFixed   int                `json:"witness_verified_fixed,omitempty"`
+	WitnessDismissed       int                `json:"witness_dismissed,omitempty"`
+	WitnessTruePositivePct float64            `json:"witness_true_positive_pct,omitempty"`
+	Findings               []FindingClaim     `json:"findings,omitempty"`
+	Models                 []ModelTelemetry   `json:"models,omitempty"`
 }
 
 // ExecutionProofReport is the tamper-evident verification artifact emitted for an audit.
 type ExecutionProofReport struct {
-	ProjectName          string               `json:"project_name"`
-	GeneratedAt          time.Time            `json:"generated_at"`
-	RepoScope            RepoScopeProof       `json:"repo_scope"`
-	Capabilities         []CapabilityEvidence `json:"capabilities"`
-	ExecutedCount        int                  `json:"executed_count"`
-	ApplicableCount      int                  `json:"applicable_count"`
-	CapabilityCoveragePc float64              `json:"capability_coverage_pct"`
-	Grounding            GroundingAudit       `json:"grounding"`
-	Patches              []PatchBranchProof   `json:"patches"`
-	Models               []ModelTelemetry     `json:"models"`
-	AuditChainEventCount int                  `json:"audit_chain_event_count"`
-	AuditChainVerified   bool                 `json:"audit_chain_verified"`
-	ManualChecks         []string             `json:"manual_checks"`
-	ProofSHA256          string               `json:"proof_sha256"`
+	ProjectName            string               `json:"project_name"`
+	GeneratedAt            time.Time            `json:"generated_at"`
+	RepoScope              RepoScopeProof       `json:"repo_scope"`
+	Capabilities           []CapabilityEvidence `json:"capabilities"`
+	ExecutedCount          int                  `json:"executed_count"`
+	ApplicableCount        int                  `json:"applicable_count"`
+	CapabilityCoveragePc   float64              `json:"capability_coverage_pct"`
+	Grounding              GroundingAudit       `json:"grounding"`
+	WitnessEvaluated       int                  `json:"witness_evaluated,omitempty"`
+	WitnessConfirmed       int                  `json:"witness_confirmed,omitempty"`
+	WitnessVerifiedFixed   int                  `json:"witness_verified_fixed,omitempty"`
+	WitnessDismissed       int                  `json:"witness_dismissed,omitempty"`
+	WitnessTruePositivePct float64              `json:"witness_true_positive_pct,omitempty"`
+	Patches                []PatchBranchProof   `json:"patches"`
+	Models                 []ModelTelemetry     `json:"models"`
+	AuditChainEventCount   int                  `json:"audit_chain_event_count"`
+	AuditChainVerified     bool                 `json:"audit_chain_verified"`
+	ManualChecks           []string             `json:"manual_checks"`
+	ProofSHA256            string               `json:"proof_sha256"`
 }
 
 // BuildExecutionProof deterministically inspects the repository (when RepoDir is
@@ -208,19 +218,24 @@ func BuildExecutionProof(ctx context.Context, in ProofInput) *ExecutionProofRepo
 	manualChecks := buildManualChecks(scope, patches, in.AuditChainVerified)
 
 	rep := &ExecutionProofReport{
-		ProjectName:          project,
-		GeneratedAt:          time.Now().UTC().Truncate(time.Second),
-		RepoScope:            scope,
-		Capabilities:         caps,
-		ExecutedCount:        executed,
-		ApplicableCount:      applicable,
-		CapabilityCoveragePc: covPct,
-		Grounding:            grounding,
-		Patches:              patches,
-		Models:               models,
-		AuditChainEventCount: in.AuditChainEventCount,
-		AuditChainVerified:   in.AuditChainVerified,
-		ManualChecks:         manualChecks,
+		ProjectName:            project,
+		GeneratedAt:            time.Now().UTC().Truncate(time.Second),
+		RepoScope:              scope,
+		Capabilities:           caps,
+		ExecutedCount:          executed,
+		ApplicableCount:        applicable,
+		CapabilityCoveragePc:   covPct,
+		Grounding:              grounding,
+		WitnessEvaluated:       in.WitnessEvaluated,
+		WitnessConfirmed:       in.WitnessConfirmed,
+		WitnessVerifiedFixed:   in.WitnessVerifiedFixed,
+		WitnessDismissed:       in.WitnessDismissed,
+		WitnessTruePositivePct: in.WitnessTruePositivePct,
+		Patches:                patches,
+		Models:                 models,
+		AuditChainEventCount:   in.AuditChainEventCount,
+		AuditChainVerified:     in.AuditChainVerified,
+		ManualChecks:           manualChecks,
 	}
 	rep.ProofSHA256 = computeProofSHA256(rep)
 	return rep
@@ -634,6 +649,10 @@ func RenderProofMarkdown(rep *ExecutionProofReport) string {
 	}
 	if rep.Grounding.TotalFindings > 0 {
 		fmt.Fprintf(&b, "- **On-Disk Finding Grounding:** %d / %d files verified (%.1f%%)\n", rep.Grounding.GroundedFiles, rep.Grounding.TotalFindings, rep.Grounding.GroundingPct)
+	}
+	if rep.WitnessEvaluated > 0 {
+		fmt.Fprintf(&b, "- **Defensive Witness Verification:** %d evaluated (%d confirmed, %d verified fixed, %d false positives dismissed · %.1f%% true-positive rate)\n",
+			rep.WitnessEvaluated, rep.WitnessConfirmed, rep.WitnessVerifiedFixed, rep.WitnessDismissed, rep.WitnessTruePositivePct)
 	}
 	fmt.Fprintf(&b, "- **Hash-Chained Audit Log:** verified=`%v` (%d events)\n\n", rep.AuditChainVerified, rep.AuditChainEventCount)
 
