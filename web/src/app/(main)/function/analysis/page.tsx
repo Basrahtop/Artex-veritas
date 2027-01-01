@@ -35,8 +35,11 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
 import type {
+  AuditCacheStats,
+  BenchmarkAggregate,
   BinArtifact,
   CompliancePostureReport,
+  DeltaPlan,
   ExecutionProofRecord,
   IntelChunk,
   IntelCitationAudit,
@@ -51,6 +54,8 @@ import type {
   SASTScan,
   SBOMRecord,
   SecuritySource,
+  WitnessRunRecord,
+  WitnessSummary,
 } from "@/lib/types";
 
 const SEV_STYLE: Record<string, string> = {
@@ -172,10 +177,30 @@ export default function AppSecAnalysisPage() {
   const [proofProject, setProofProject] = React.useState("");
   const [proofBusy, setProofBusy] = React.useState(false);
 
+  // Incremental Cache & 1..3 Trial Benchmarks state
+  const [cacheStats, setCacheStats] = React.useState<AuditCacheStats | null>(null);
+  const [deltaRepo, setDeltaRepo] = React.useState("");
+  const [deltaModel, setDeltaModel] = React.useState("deepseek-flash");
+  const [deltaMode, setDeltaMode] = React.useState<"incremental" | "benchmark">("incremental");
+  const [deltaTrial, setDeltaTrial] = React.useState("1");
+  const [deltaPlan, setDeltaPlan] = React.useState<DeltaPlan | null>(null);
+  const [deltaBusy, setDeltaBusy] = React.useState(false);
+  const [benchAggs, setBenchAggs] = React.useState<BenchmarkAggregate[]>([]);
+
+  // Safe Defensive Witness Verification state
+  const [witnessRuns, setWitnessRuns] = React.useState<WitnessRunRecord[]>([]);
+  const [witnessSummary, setWitnessSummary] = React.useState<WitnessSummary | null>(null);
+  const [witnessRepo, setWitnessRepo] = React.useState("");
+  const [witnessFindingRef, setWitnessFindingRef] = React.useState("");
+  const [witnessTestFile, setWitnessTestFile] = React.useState("");
+  const [witnessTestCode, setWitnessTestCode] = React.useState("");
+  const [witnessDiff, setWitnessDiff] = React.useState("");
+  const [witnessBusy, setWitnessBusy] = React.useState(false);
+
   const loadAll = React.useCallback(async () => {
     setLoading(true);
     try {
-      const [an, sc, is, bin, pt, dc, tl, src, pos, sb, prf] = await Promise.all([
+      const [an, sc, is, bin, pt, dc, tl, src, pos, sb, prf, cSt, bAg, wRes] = await Promise.all([
         api.analysisAnalyzers().catch(() => []),
         api.analysisSASTScans().catch(() => []),
         api.analysisSASTIssues({ limit: 100 }).catch(() => []),
@@ -187,6 +212,9 @@ export default function AppSecAnalysisPage() {
         api.analysisCompliancePosture().catch(() => null),
         api.analysisSBOMs().catch(() => []),
         api.analysisExecutionProofs().catch(() => []),
+        api.analysisCacheStats().catch(() => null),
+        api.analysisBenchmarks().catch(() => null),
+        api.analysisWitnessRuns().catch(() => null),
       ]);
       setAnalyzers(an);
       setScans(sc);
@@ -201,6 +229,12 @@ export default function AppSecAnalysisPage() {
       if (pos) setPosture(pos.report);
       setSboms(sb);
       setProofs(prf);
+      if (cSt) setCacheStats(cSt.stats);
+      if (bAg) setBenchAggs(bAg.aggregates ?? []);
+      if (wRes) {
+        setWitnessRuns(wRes.runs ?? []);
+        setWitnessSummary(wRes.summary);
+      }
     } finally {
       setLoading(false);
     }
@@ -546,6 +580,53 @@ export default function AppSecAnalysisPage() {
       toast.error((e as Error).message);
     } finally {
       setProofBusy(false);
+    }
+  }
+
+  async function handlePlanDelta() {
+    if (!deltaRepo.trim() || !deltaModel.trim()) {
+      toast.error("Enter a repository path and model identifier");
+      return;
+    }
+    setDeltaBusy(true);
+    try {
+      const plan = await api.analysisCachePlanDelta({
+        repo_dir: deltaRepo.trim(),
+        mode: deltaMode,
+        trial_index: deltaMode === "benchmark" ? Number(deltaTrial) || 1 : 0,
+        model: deltaModel.trim(),
+      });
+      setDeltaPlan(plan);
+      toast.success(
+        `Delta plan ready (${plan.namespace}): ${plan.hit_count}/${plan.total_files} cache hits (${plan.miss_count} files need LLM calls)`,
+      );
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setDeltaBusy(false);
+    }
+  }
+
+  async function handleRunWitness() {
+    if (!witnessRepo.trim() || !witnessTestFile.trim() || !witnessTestCode.trim()) {
+      toast.error("Enter repo directory, witness test filename, and test code");
+      return;
+    }
+    setWitnessBusy(true);
+    try {
+      const rec = await api.analysisRunWitness({
+        repo_dir: witnessRepo.trim(),
+        finding_ref: witnessFindingRef.trim() || undefined,
+        test_file_path: witnessTestFile.trim(),
+        test_code: witnessTestCode,
+        unified_diff: witnessDiff.trim() || undefined,
+      });
+      toast.success(`Witness #${rec.id}: ${rec.result.verdict} (${rec.result.duration_ms}ms)`);
+      await loadAll();
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setWitnessBusy(false);
     }
   }
 
@@ -1465,6 +1546,234 @@ export default function AppSecAnalysisPage() {
                 <p className="py-4 text-center text-muted-foreground text-sm">
                   No execution proof generated yet. Click &ldquo;{t("compliance.generateProofBtn")}&rdquo; to sign a tamper-evident capability coverage certificate.
                 </p>
+              )}
+            </CardContent>
+          </Card>
+
+          {/* Incremental Content-Hash Audit Cache & 1..3 Trial Benchmarks */}
+          <Card>
+            <CardHeader className="pb-3">
+              <CardTitle className="text-base">Incremental Content-Hash Audit Cache &amp; Multi-Trial Benchmarks (1–3 Runs)</CardTitle>
+              <CardDescription>
+                Unchanged files in <code className="font-mono">incremental</code> mode reuse cached findings with zero LLM calls so patch and release-gate re-verification costs pennies. Public benchmarks run in isolated <code className="font-mono">benchmark:trial:1..3</code> namespaces without touching the production cache.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              {cacheStats && (
+                <div className="grid gap-3 sm:grid-cols-4">
+                  <div className="rounded-lg border p-3">
+                    <div className="text-muted-foreground text-xs">Incremental Cache Entries</div>
+                    <div className="mt-1 font-bold text-xl">{cacheStats.incremental_entries}</div>
+                  </div>
+                  <div className="rounded-lg border p-3">
+                    <div className="text-muted-foreground text-xs">Benchmark Trial Entries</div>
+                    <div className="mt-1 font-bold text-xl">{cacheStats.benchmark_entries}</div>
+                  </div>
+                  <div className="rounded-lg border p-3">
+                    <div className="text-muted-foreground text-xs">Distinct Models Cached</div>
+                    <div className="mt-1 font-bold text-xl">{cacheStats.distinct_models}</div>
+                  </div>
+                  <div className="rounded-lg border p-3">
+                    <div className="text-muted-foreground text-xs">Recorded Cached Spend</div>
+                    <div className="mt-1 font-bold text-xl">${cacheStats.total_cached_cost_usd.toFixed(4)}</div>
+                  </div>
+                </div>
+              )}
+
+              <div className="grid gap-2 sm:grid-cols-5">
+                <Input
+                  className="sm:col-span-2"
+                  placeholder="Any local Git repository path"
+                  value={deltaRepo}
+                  onChange={(e) => setDeltaRepo(e.target.value)}
+                />
+                <Input
+                  placeholder="Model ID (e.g. deepseek-flash)"
+                  value={deltaModel}
+                  onChange={(e) => setDeltaModel(e.target.value)}
+                />
+                <Select value={deltaMode} onValueChange={(v) => setDeltaMode(v as "incremental" | "benchmark")}>
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="incremental">Incremental (0-call cache)</SelectItem>
+                    <SelectItem value="benchmark">Benchmark Trial (1–3)</SelectItem>
+                  </SelectContent>
+                </Select>
+                <div className="flex gap-2">
+                  {deltaMode === "benchmark" && (
+                    <Select value={deltaTrial} onValueChange={setDeltaTrial}>
+                      <SelectTrigger className="w-24">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="1">Trial 1</SelectItem>
+                        <SelectItem value="2">Trial 2</SelectItem>
+                        <SelectItem value="3">Trial 3</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  )}
+                  <Button onClick={() => void handlePlanDelta()} disabled={deltaBusy} className="w-full">
+                    {deltaBusy ? "Planning..." : "Plan Delta"}
+                  </Button>
+                </div>
+              </div>
+
+              {deltaPlan && (
+                <div className="rounded-lg border p-3 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-mono font-semibold">
+                      {deltaPlan.namespace} · {deltaPlan.model} · {deltaPlan.git_commit_sha ? `HEAD ${deltaPlan.git_commit_sha.slice(0, 10)}` : deltaPlan.repo_dir}
+                    </span>
+                    <Pill
+                      text={`${deltaPlan.hit_count}/${deltaPlan.total_files} cache hits (${deltaPlan.cache_hit_rate_pct}%) · ${deltaPlan.miss_count} misses`}
+                      cls={deltaPlan.miss_count === 0 ? GRADE_STYLE.A : GRADE_STYLE.C}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {benchAggs.length > 0 && (
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>Project</TableHead>
+                      <TableHead>Model</TableHead>
+                      <TableHead>Trials</TableHead>
+                      <TableHead>Findings (Mean ± SD)</TableHead>
+                      <TableHead>Witness TP%</TableHead>
+                      <TableHead>Patch pass@1</TableHead>
+                      <TableHead>Cost USD (Mean)</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {benchAggs.map((a) => (
+                      <TableRow key={a.aggregate_sha256}>
+                        <TableCell className="font-medium text-xs">{a.project_name}</TableCell>
+                        <TableCell className="font-mono text-xs">{a.model}</TableCell>
+                        <TableCell className="font-mono text-xs">{a.trial_count}/{a.max_trials_allowed}</TableCell>
+                        <TableCell className="font-mono text-xs">
+                          {a.findings.mean.toFixed(1)} ± {a.findings.std_dev.toFixed(1)}
+                        </TableCell>
+                        <TableCell className="font-mono text-xs">{a.witness_confirmed_pct.mean.toFixed(1)}%</TableCell>
+                        <TableCell className="font-mono text-xs">{a.patch_pass_rate_pct.mean.toFixed(1)}%</TableCell>
+                        <TableCell className="font-mono text-xs">${a.cost_usd.mean.toFixed(4)}</TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              )}
+            </CardContent>
+          </Card>
+
+          {/* Safe Defensive Witness Verification (Red -> Green False-Positive Filter) */}
+          <Card>
+            <CardHeader className="pb-3">
+              <CardTitle className="text-base">Safe Defensive Witness Verification (Red → Green False-Positive Filter)</CardTitle>
+              <CardDescription>
+                Runs local defensive security unit tests inside temporary detached Git worktrees (base repo untouched, secrets stripped, zero live host traffic) to prove findings are real (<code className="font-mono">CONFIRMED</code> / <code className="font-mono">VERIFIED_FIXED</code>) or automatically dismiss noise (<code className="font-mono">DISMISSED_MITIGATED</code>).
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              {witnessSummary && (
+                <div className="grid gap-3 sm:grid-cols-5">
+                  <div className="rounded-lg border p-3">
+                    <div className="text-muted-foreground text-xs">Evaluated</div>
+                    <div className="mt-1 font-bold text-xl">{witnessSummary.total_evaluated}</div>
+                  </div>
+                  <div className="rounded-lg border p-3">
+                    <div className="text-muted-foreground text-xs">Confirmed (Red)</div>
+                    <div className="mt-1 font-bold text-orange-600 text-xl">{witnessSummary.confirmed_count}</div>
+                  </div>
+                  <div className="rounded-lg border p-3">
+                    <div className="text-muted-foreground text-xs">Verified Fixed (Red→Green)</div>
+                    <div className="mt-1 font-bold text-emerald-600 text-xl">{witnessSummary.verified_fixed_count}</div>
+                  </div>
+                  <div className="rounded-lg border p-3">
+                    <div className="text-muted-foreground text-xs">False Positives Dismissed</div>
+                    <div className="mt-1 font-bold text-sky-600 text-xl">{witnessSummary.dismissed_count}</div>
+                  </div>
+                  <div className="rounded-lg border p-3">
+                    <div className="text-muted-foreground text-xs">Verified True-Positive %</div>
+                    <div className="mt-1 font-bold text-xl">{witnessSummary.true_positive_rate_pct}%</div>
+                  </div>
+                </div>
+              )}
+
+              <div className="grid gap-2 sm:grid-cols-3">
+                <Input
+                  placeholder="Target repository path"
+                  value={witnessRepo}
+                  onChange={(e) => setWitnessRepo(e.target.value)}
+                />
+                <Input
+                  placeholder="Witness test path (e.g. auth_witness_test.go or auth.test.ts)"
+                  value={witnessTestFile}
+                  onChange={(e) => setWitnessTestFile(e.target.value)}
+                />
+                <Input
+                  placeholder="Finding reference (optional, e.g. D1-01)"
+                  value={witnessFindingRef}
+                  onChange={(e) => setWitnessFindingRef(e.target.value)}
+                />
+              </div>
+              <Textarea
+                rows={4}
+                className="font-mono text-xs"
+                placeholder="Paste self-contained defensive security unit test code (runs only inside isolated temp worktree)..."
+                value={witnessTestCode}
+                onChange={(e) => setWitnessTestCode(e.target.value)}
+              />
+              <Textarea
+                rows={3}
+                className="font-mono text-xs"
+                placeholder="Optional candidate unified diff for full Red -> Green VERIFIED_FIXED check..."
+                value={witnessDiff}
+                onChange={(e) => setWitnessDiff(e.target.value)}
+              />
+              <Button onClick={() => void handleRunWitness()} disabled={witnessBusy}>
+                <PlayIcon className="size-4" />
+                {witnessBusy ? "Running Isolated Witness Test..." : "Run Defensive Witness Test"}
+              </Button>
+
+              {witnessRuns.length > 0 && (
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>Finding</TableHead>
+                      <TableHead>Test File</TableHead>
+                      <TableHead>Ecosystem</TableHead>
+                      <TableHead>Verdict</TableHead>
+                      <TableHead>Witness SHA-256</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {witnessRuns.slice(0, 15).map((wr) => {
+                      const vCls =
+                        wr.result.verdict === "VERIFIED_FIXED"
+                          ? GRADE_STYLE.A
+                          : wr.result.verdict === "CONFIRMED"
+                            ? GRADE_STYLE.F
+                            : wr.result.verdict === "DISMISSED_MITIGATED"
+                              ? "bg-sky-500/15 text-sky-600 dark:text-sky-400"
+                              : GRADE_STYLE.C;
+                      return (
+                        <TableRow key={wr.id}>
+                          <TableCell className="font-mono text-xs">{wr.result.finding_ref || `#${wr.id}`}</TableCell>
+                          <TableCell className="font-mono text-xs">{wr.result.test_file_path}</TableCell>
+                          <TableCell className="text-xs">{wr.result.ecosystem}</TableCell>
+                          <TableCell>
+                            <Pill text={wr.result.verdict} cls={vCls} />
+                          </TableCell>
+                          <TableCell className="font-mono text-muted-foreground text-xs">
+                            {wr.result.witness_sha256.slice(0, 16)}…
+                          </TableCell>
+                        </TableRow>
+                      );
+                    })}
+                  </TableBody>
+                </Table>
               )}
             </CardContent>
           </Card>
