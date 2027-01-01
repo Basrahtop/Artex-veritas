@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/base64"
 	"errors"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"github.com/Autumn-27/artex/analysis/compliance"
 	"github.com/Autumn-27/artex/analysis/intelqa"
 	"github.com/Autumn-27/artex/analysis/patch"
+	"github.com/Autumn-27/artex/analysis/proof"
 	"github.com/Autumn-27/artex/analysis/sast"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/security/audit"
@@ -60,6 +62,11 @@ func (s *Server) registerAnalysisRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/security/analysis/compliance/sboms", s.analysisListSBOMs)
 	mux.HandleFunc("POST /api/v1/security/analysis/compliance/sboms/generate", s.analysisGenerateSBOM)
 	mux.HandleFunc("POST /api/v1/security/analysis/compliance/sboms/import", s.analysisImportSBOM)
+
+	// Tamper-Evident Audit Execution Proofs & Capability Coverage
+	mux.HandleFunc("GET /api/v1/security/analysis/proofs", s.analysisListExecutionProofs)
+	mux.HandleFunc("POST /api/v1/security/analysis/proofs/generate", s.analysisGenerateExecutionProof)
+	mux.HandleFunc("GET /api/v1/security/analysis/proofs/{id}", s.analysisGetExecutionProof)
 }
 
 func (s *Server) auditAnalysisEvent(r *http.Request, module, action string, attrs map[string]any) {
@@ -878,4 +885,208 @@ func (s *Server) analysisImportSBOM(w http.ResponseWriter, r *http.Request) {
 	}
 	s.auditAnalysisEvent(r, "compliance", "import_sbom", map[string]any{"sbom_id": rec.ID, "components": rec.ComponentCount})
 	writeJSON(w, 201, rec)
+}
+
+// ---- Tamper-Evident Audit Execution Proof handlers ----
+
+func (s *Server) buildExecutionProofFromDB(ctx context.Context, pg *db.DB, projectName, repoDir string, filesAudited int, models []proof.ModelTelemetry) (*proof.ExecutionProofReport, error) {
+	scans, err := pg.ListSASTScans(100)
+	if err != nil {
+		return nil, err
+	}
+	issues, err := pg.ListSASTIssues(0, "", "", "", 500)
+	if err != nil {
+		return nil, err
+	}
+	artifacts, err := pg.ListBinArtifacts(100)
+	if err != nil {
+		return nil, err
+	}
+	patches, err := pg.ListPatchCandidates(100)
+	if err != nil {
+		return nil, err
+	}
+	patchRuns, _ := pg.CountPatchRuns()
+	intelDocs, _ := pg.ListIntelDocuments(100)
+	intelTimelines, _ := pg.ListIntelTimelines(100)
+	sboms, _ := pg.ListSBOMs(10)
+
+	// Probe installed SAST analyzers and collect analyzers that actually ran.
+	var installedAnalyzers []string
+	for _, a := range sast.DetectAnalyzers(ctx) {
+		if a.Installed {
+			installedAnalyzers = append(installedAnalyzers, a.ID)
+		}
+	}
+	execSet := map[string]bool{}
+	var executedAnalyzers []string
+	for _, sc := range scans {
+		for _, a := range sc.Analyzers {
+			if !execSet[a] {
+				execSet[a] = true
+				executedAnalyzers = append(executedAnalyzers, a)
+			}
+		}
+	}
+
+	// Evaluate compliance posture snapshot from the same records.
+	pin := compliance.PostureInput{ProjectName: projectName}
+	var claims []proof.FindingClaim
+	for _, iss := range issues {
+		pin.Issues = append(pin.Issues, compliance.IssueInput{
+			CWE: iss.CWE, Severity: iss.Severity, TriageStatus: iss.TriageStatus,
+		})
+		claims = append(claims, proof.FindingClaim{
+			ID:        strconv.FormatInt(iss.ID, 10),
+			Title:     iss.Message,
+			FilePath:  iss.FilePath,
+			StartLine: iss.StartLine,
+		})
+	}
+	for _, art := range artifacts {
+		pin.Artifacts = append(pin.Artifacts, compliance.ArtifactInput{
+			FileName: art.FileName, HardeningScore: art.HardeningScore,
+			HardeningGrade: art.HardeningGrade, PackedSuspected: art.PackedSuspected,
+		})
+	}
+	var patchProofs []proof.PatchBranchProof
+	for _, p := range patches {
+		pin.Patches = append(pin.Patches, compliance.PatchInput{
+			Status: p.Status, FirstAttemptPass: p.FirstAttemptPass, RegressionFree: p.RegressionFree,
+		})
+		patchProofs = append(patchProofs, proof.PatchBranchProof{
+			CandidateID:    p.ID,
+			Title:          p.Title,
+			Status:         p.Status,
+			FirstPass:      p.FirstAttemptPass,
+			RegressionFree: p.RegressionFree,
+			AppliedBranch:  p.AppliedBranch,
+			CommitSHA:      p.AppliedCommitSHA,
+			BaseRef:        p.AppliedBaseRef,
+		})
+	}
+	sbomCompCount := 0
+	if len(sboms) > 0 {
+		sum := sboms[0].Summary
+		pin.SBOM = &sum
+		sbomCompCount = sboms[0].ComponentCount
+	}
+	posture := compliance.EvaluatePosture(pin)
+
+	// Verify immutable security audit hash-chain directly from PostgreSQL.
+	chainVerified := false
+	chainCount := 0
+	if ver, verr := pg.VerifySecurityChain(100000); verr == nil {
+		chainVerified = ver.Valid
+		chainCount = ver.Checked
+	}
+
+	resolvedDir := s.resolveAnalysisPath(repoDir)
+	return proof.BuildExecutionProof(ctx, proof.ProofInput{
+		ProjectName:          projectName,
+		RepoDir:              resolvedDir,
+		SourceFilesAudited:   filesAudited,
+		InstalledAnalyzers:   installedAnalyzers,
+		ExecutedAnalyzers:    executedAnalyzers,
+		SASTScanCount:        len(scans),
+		SASTIssueCount:       len(issues),
+		BinArtifactCount:     len(artifacts),
+		PatchCandidates:      patchProofs,
+		PatchRunCount:        patchRuns,
+		IntelDocCount:        len(intelDocs),
+		IntelTimelineCount:   len(intelTimelines),
+		SBOMCount:            len(sboms),
+		SBOMComponentCount:   sbomCompCount,
+		ComplianceScore:      posture.OverallScore,
+		ComplianceGate:       posture.Gate.Verdict,
+		ComplianceReportHash: posture.ReportSHA256,
+		AuditChainEventCount: chainCount,
+		AuditChainVerified:   chainVerified,
+		Findings:             claims,
+		Models:               models,
+	}), nil
+}
+
+func (s *Server) analysisListExecutionProofs(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	items, err := pg.ListExecutionProofs(limit)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"proofs": items})
+}
+
+func (s *Server) analysisGenerateExecutionProof(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	var req struct {
+		ProjectName        string                 `json:"project_name"`
+		RepoDir            string                 `json:"repo_dir"`
+		SourceFilesAudited int                    `json:"source_files_audited"`
+		Models             []proof.ModelTelemetry `json:"models"`
+	}
+	_ = decode(r, &req)
+
+	rep, err := s.buildExecutionProofFromDB(r.Context(), pg, req.ProjectName, req.RepoDir, req.SourceFilesAudited, req.Models)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	rec, err := pg.SaveExecutionProof(rep, securityActor(r))
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	s.auditAnalysisEvent(r, "proof", "generate_execution_proof", map[string]any{
+		"proof_id":      rec.ID,
+		"proof_sha256":  rec.ProofSHA256,
+		"executed":      rec.ExecutedCount,
+		"applicable":    rec.ApplicableCount,
+		"grounding_pct": rec.GroundingPct,
+	})
+	writeJSON(w, 201, map[string]any{
+		"record":          rec,
+		"markdown":        proof.RenderProofMarkdown(rep),
+		"digest_verified": proof.VerifyProofDigest(rep),
+	})
+}
+
+func (s *Server) analysisGetExecutionProof(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	id, ok := pathInt(r, "id")
+	if !ok || id <= 0 {
+		writeErr(w, 400, "bad proof id")
+		return
+	}
+	rec, err := pg.GetExecutionProof(id)
+	if errors.Is(err, db.ErrAnalysisNotFound) {
+		writeErr(w, 404, "execution proof not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if strings.EqualFold(r.URL.Query().Get("format"), "markdown") {
+		w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+		w.Header().Set("Content-Disposition", `attachment; filename="artex-execution-proof.md"`)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(proof.RenderProofMarkdown(&rec.Report)))
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"record":          rec,
+		"markdown":        proof.RenderProofMarkdown(&rec.Report),
+		"digest_verified": proof.VerifyProofDigest(&rec.Report),
+	})
 }

@@ -31,6 +31,9 @@ func TestAnalysisRBACMatrix(t *testing.T) {
 		{http.MethodPost, "/api/v1/security/analysis/intel/documents", "security_operator", true},
 		{http.MethodPost, "/api/v1/security/analysis/intel/verify-citations", "security_operator", true},
 		{http.MethodGet, "/api/v1/security/analysis/compliance/posture", "viewer", true},
+		{http.MethodGet, "/api/v1/security/analysis/proofs", "viewer", true},
+		{http.MethodPost, "/api/v1/security/analysis/proofs/generate", "operator", false},
+		{http.MethodPost, "/api/v1/security/analysis/proofs/generate", "security_operator", true},
 		{http.MethodPost, "/api/v1/security/analysis/compliance/sboms/generate", "operator", false},
 		{http.MethodPost, "/api/v1/security/analysis/compliance/sboms/generate", "security_operator", true},
 		// Approve/Reject routes require approver / security_admin / admin (NOT security_operator)
@@ -102,8 +105,8 @@ func TestAnalysisAnalyzerProbeAndSliceEndpoint(t *testing.T) {
 func TestAnalysisHostToolsRegistered(t *testing.T) {
 	srv := &Server{}
 	tools := srv.analysisTools()
-	if len(tools) != 18 {
-		t.Fatalf("expected 18 analysis host tools, got %d", len(tools))
+	if len(tools) != 19 {
+		t.Fatalf("expected 19 analysis host tools, got %d", len(tools))
 	}
 	binds := analysisToolBindings()
 	for _, tool := range tools {

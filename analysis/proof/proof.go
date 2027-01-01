@@ -614,7 +614,7 @@ func buildManualChecks(scope RepoScopeProof, patches []PatchBranchProof, chainVe
 		}
 	}
 	if chainVerified {
-		checks = append(checks, "Verify immutable security audit hash-chain: GET /api/v1/security/audit/verify")
+		checks = append(checks, "Verify immutable security audit hash-chain: GET /api/v1/security/events/verify")
 	} else {
 		checks = append(checks, "Note: Audit chain verification was not active in this session; re-run with PostgreSQL audit logging enabled for full hash-chain proof.")
 	}
