@@ -10,6 +10,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -507,20 +508,103 @@ func (s *Server) WarnIfExposed(addr string) {
 	log.Printf("[auth] warning: the admin password has not been set yet and the server is bound to %q, so other hosts can connect. Initialisation still requires the setup token, but do not expose this port to external networks until initial setup is complete (default 127.0.0.1:8787)", addr)
 }
 
-// extractToken reads the JWT from Authorization: Bearer header,
-// artex_token cookie, or ?token= query param (for SSE connections).
-func extractToken(r *http.Request) string {
-	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
-		return strings.TrimPrefix(h, "Bearer ")
+// isSecureRequest reports whether the request arrived over HTTPS directly or
+// behind a TLS-terminating reverse proxy.
+func isSecureRequest(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
 	}
-	if c, err := r.Cookie("artex_token"); err == nil && c.Value != "" {
-		return c.Value
-	}
-	return r.URL.Query().Get("token")
+	return strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
 }
 
-// requireAuth wraps h with JWT validation.
-// /api/auth/* and /api/health are exempt.
+func setSessionCookie(w http.ResponseWriter, r *http.Request, token string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     "artex_token",
+		Value:    token,
+		Path:     "/",
+		MaxAge:   int(jwtTTL / time.Second),
+		HttpOnly: true,
+		Secure:   isSecureRequest(r),
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func clearSessionCookie(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     "artex_token",
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   isSecureRequest(r),
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+// POST /api/auth/logout — expires the HttpOnly session cookie.
+func (s *Server) authLogout(w http.ResponseWriter, r *http.Request) {
+	clearSessionCookie(w, r)
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// extractTokenWithSource reads the JWT from Authorization: Bearer header or the
+// HttpOnly artex_token cookie. URL ?token= query parameters are rejected by
+// default to prevent leaking long-lived JWTs in logs, proxy caches, and referrers
+// (operators may explicitly opt in for legacy SSE clients via
+// ARTEX_ALLOW_QUERY_TOKEN_SSE=true on GET SSE streams only).
+func extractTokenWithSource(r *http.Request) (token string, viaCookie bool) {
+	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
+		return strings.TrimPrefix(h, "Bearer "), false
+	}
+	if c, err := r.Cookie("artex_token"); err == nil && c.Value != "" {
+		return c.Value, true
+	}
+	if r.Method == http.MethodGet &&
+		strings.EqualFold(strings.TrimSpace(os.Getenv("ARTEX_ALLOW_QUERY_TOKEN_SSE")), "true") &&
+		(strings.Contains(r.Header.Get("Accept"), "text/event-stream") ||
+			strings.Contains(r.URL.Path, "/stream") || strings.Contains(r.URL.Path, "/events")) {
+		return r.URL.Query().Get("token"), false
+	}
+	return "", false
+}
+
+// extractToken reads the JWT from Authorization: Bearer header or artex_token cookie.
+func extractToken(r *http.Request) string {
+	tok, _ := extractTokenWithSource(r)
+	return tok
+}
+
+// verifyCookieCSRF enforces same-origin Origin/Referer and non-simple header
+// checks on cookie-authenticated state-changing requests (POST/PUT/PATCH/DELETE).
+func verifyCookieCSRF(r *http.Request) bool {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	}
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil || !strings.EqualFold(u.Host, r.Host) {
+			return false
+		}
+		return true
+	}
+	referer := strings.TrimSpace(r.Header.Get("Referer"))
+	if referer != "" {
+		u, err := url.Parse(referer)
+		if err != nil || !strings.EqualFold(u.Host, r.Host) {
+			return false
+		}
+		return true
+	}
+	// If neither Origin nor Referer is sent (e.g. privacy-stripped browser/test),
+	// require an explicit custom X-Requested-With header which cross-origin
+	// simple requests cannot forge without CORS preflight.
+	return strings.TrimSpace(r.Header.Get("X-Requested-With")) != ""
+}
+
+// requireAuth wraps h with JWT validation and CSRF verification for
+// cookie-authenticated mutating requests. /api/auth/* and /api/health are exempt.
 func (s *Server) requireAuth(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
@@ -528,9 +612,13 @@ func (s *Server) requireAuth(h http.Handler) http.Handler {
 			h.ServeHTTP(w, r)
 			return
 		}
-		tok := extractToken(r)
+		tok, viaCookie := extractTokenWithSource(r)
 		if tok == "" {
 			writeErr(w, 401, authErrUnauthorized)
+			return
+		}
+		if viaCookie && !verifyCookieCSRF(r) {
+			writeErr(w, http.StatusForbidden, "csrf validation failed for cookie-authenticated request")
 			return
 		}
 		id, ok := s.identityForToken(tok)
@@ -656,6 +744,7 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	log.Printf("[auth] admin password initialised (client=%s)", clientLogID(r))
+	setSessionCookie(w, r, tok)
 	writeJSON(w, 200, map[string]any{"token": tok})
 }
 
@@ -731,6 +820,7 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		log.Printf("[auth] password changed for user %q; older tokens are invalidated (client=%s)", u.Username, clientLogID(r))
+		setSessionCookie(w, r, tok)
 		writeJSON(w, 200, map[string]any{"ok": true, "token": tok})
 		return
 	}
@@ -766,6 +856,7 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	log.Printf("[auth] admin password changed; all existing sessions are invalidated (client=%s)", clientLogID(r))
+	setSessionCookie(w, r, tok)
 	writeJSON(w, 200, map[string]any{"ok": true, "token": tok})
 }
 
@@ -817,6 +908,7 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.limiter().reset(key)
+		setSessionCookie(w, r, tok)
 		writeJSON(w, 200, map[string]any{"token": tok, "username": u.Username, "role": u.Role})
 		return
 	}
@@ -845,6 +937,7 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, authErrTokenGen)
 		return
 	}
+	setSessionCookie(w, r, tok)
 	writeJSON(w, 200, map[string]any{"token": tok, "username": "ARTEX", "role": "admin"})
 }
 
