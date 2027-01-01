@@ -4241,7 +4241,11 @@
       "postureTitle": "Postura OWASP ASVS v4.0.3 y CWE Top 25",
       "downloadMd": "Descargar Informe Markdown",
       "sbomTitle": "Generador e Importador CycloneDX 1.5 SBOM",
-      "sbomDesc": "Genera un SBOM CycloneDX 1.5 desde go.mod, package.json, requirements.txt y Cargo.toml, o importa uno externo."
+      "sbomDesc": "Genera un SBOM CycloneDX 1.5 desde go.mod, package.json, requirements.txt y Cargo.toml, o importa uno externo.",
+      "proofTitle": "Audit Execution Proof & Capability Coverage",
+      "proofDesc": "Tamper-evident SHA-256 verification certificate proving which framework modules executed, were not applicable, or were skipped, with on-disk grounding and hash-chain verification.",
+      "generateProofBtn": "Generate Execution Proof",
+      "downloadProofMd": "Download Proof Markdown"
     }
   }
 }

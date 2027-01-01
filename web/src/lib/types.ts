@@ -2333,3 +2333,60 @@ export interface SBOMRecord {
   created_at: string;
 }
 
+export interface CapabilityEvidence {
+  id: string;
+  name: string;
+  status: "EXECUTED" | "PARTIAL" | "NOT_APPLICABLE" | "SKIPPED" | "FAILED";
+  evidence_count: number;
+  detail: string;
+  tool_calls?: string[];
+}
+
+export interface ExecutionProofReport {
+  project_name: string;
+  generated_at: string;
+  repo_scope: {
+    repo_dir?: string;
+    git_branch?: string;
+    git_commit_sha?: string;
+    working_tree_clean: boolean;
+    source_files_found: number;
+    source_files_audited: number;
+    coverage_pct: number;
+    binaries_found: number;
+  };
+  capabilities: CapabilityEvidence[];
+  executed_count: number;
+  applicable_count: number;
+  capability_coverage_pct: number;
+  grounding: {
+    total_findings: number;
+    grounded_files: number;
+    grounded_lines: number;
+    grounded_snippets: number;
+    grounding_pct: number;
+    ungrounded_items?: string[];
+  };
+  audit_chain_event_count: number;
+  audit_chain_verified: boolean;
+  manual_checks: string[];
+  proof_sha256: string;
+}
+
+export interface ExecutionProofRecord {
+  id: number;
+  project_name: string;
+  repo_dir?: string;
+  git_commit_sha?: string;
+  executed_count: number;
+  applicable_count: number;
+  capability_coverage_pct: number;
+  grounding_pct: number;
+  audit_chain_verified: boolean;
+  proof_sha256: string;
+  report: ExecutionProofReport;
+  created_by: string;
+  created_at: string;
+}
+
+

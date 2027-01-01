@@ -37,6 +37,7 @@ import { api } from "@/lib/api";
 import type {
   BinArtifact,
   CompliancePostureReport,
+  ExecutionProofRecord,
   IntelChunk,
   IntelCitationAudit,
   IntelDocument,
@@ -166,11 +167,15 @@ export default function AppSecAnalysisPage() {
   const [sbomRepo, setSbomRepo] = React.useState("");
   const [sbomName, setSbomName] = React.useState("");
   const [sbomRaw, setSbomRaw] = React.useState("");
+  const [proofs, setProofs] = React.useState<ExecutionProofRecord[]>([]);
+  const [proofRepo, setProofRepo] = React.useState("");
+  const [proofProject, setProofProject] = React.useState("");
+  const [proofBusy, setProofBusy] = React.useState(false);
 
   const loadAll = React.useCallback(async () => {
     setLoading(true);
     try {
-      const [an, sc, is, bin, pt, dc, tl, src, pos, sb] = await Promise.all([
+      const [an, sc, is, bin, pt, dc, tl, src, pos, sb, prf] = await Promise.all([
         api.analysisAnalyzers().catch(() => []),
         api.analysisSASTScans().catch(() => []),
         api.analysisSASTIssues({ limit: 100 }).catch(() => []),
@@ -181,6 +186,7 @@ export default function AppSecAnalysisPage() {
         api.securitySources().catch(() => []),
         api.analysisCompliancePosture().catch(() => null),
         api.analysisSBOMs().catch(() => []),
+        api.analysisExecutionProofs().catch(() => []),
       ]);
       setAnalyzers(an);
       setScans(sc);
@@ -194,6 +200,7 @@ export default function AppSecAnalysisPage() {
       setIocSourceId((prev) => prev || (src.length > 0 ? String(src[0].id) : ""));
       if (pos) setPosture(pos.report);
       setSboms(sb);
+      setProofs(prf);
     } finally {
       setLoading(false);
     }
@@ -524,6 +531,25 @@ export default function AppSecAnalysisPage() {
     }
   }
 
+  async function handleGenerateProof() {
+    setProofBusy(true);
+    try {
+      const res = await api.analysisGenerateExecutionProof({
+        project_name: proofProject.trim() || undefined,
+        repo_dir: proofRepo.trim() || undefined,
+      });
+      toast.success(
+        `Execution Proof #${res.record.id} generated (${res.record.executed_count}/${res.record.applicable_count} capabilities executed, digest ${res.digest_verified ? "verified" : "mismatch"})`,
+      );
+      await loadAll();
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setProofBusy(false);
+    }
+  }
+
+  const latestProof = proofs[0] ?? null;
   const filteredIssues = sevFilter === "all" ? issues : issues.filter((i) => i.severity === sevFilter);
 
   return (
@@ -1316,6 +1342,130 @@ export default function AppSecAnalysisPage() {
                   )}
                 </TableBody>
               </Table>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 pb-3">
+              <div>
+                <CardTitle className="text-base">{t("compliance.proofTitle")}</CardTitle>
+                <CardDescription>{t("compliance.proofDesc")}</CardDescription>
+              </div>
+              {latestProof && (
+                <Button asChild size="sm" variant="outline">
+                  <a href={api.analysisExecutionProofMarkdownUrl(latestProof.id)} target="_blank" rel="noreferrer">
+                    <DownloadIcon className="size-3.5" /> {t("compliance.downloadProofMd")}
+                  </a>
+                </Button>
+              )}
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <div className="flex flex-wrap gap-2">
+                <Input
+                  className="max-w-xs"
+                  placeholder="Project name (optional)"
+                  value={proofProject}
+                  onChange={(e) => setProofProject(e.target.value)}
+                />
+                <Input
+                  className="max-w-md"
+                  placeholder="Target repo directory (for Git & grounding verification)"
+                  value={proofRepo}
+                  onChange={(e) => setProofRepo(e.target.value)}
+                />
+                <Button onClick={() => void handleGenerateProof()} disabled={proofBusy}>
+                  <ClipboardCheckIcon className="size-4" />
+                  {proofBusy ? "Generating..." : t("compliance.generateProofBtn")}
+                </Button>
+              </div>
+
+              {latestProof ? (
+                <div className="space-y-3">
+                  <div className="grid gap-3 sm:grid-cols-4">
+                    <div className="rounded-lg border p-3">
+                      <div className="text-muted-foreground text-xs">Capabilities Executed</div>
+                      <div className="mt-1 font-bold text-xl">
+                        {latestProof.executed_count}/{latestProof.applicable_count}
+                      </div>
+                      <div className="text-muted-foreground text-xs">{latestProof.capability_coverage_pct}% coverage</div>
+                    </div>
+                    <div className="rounded-lg border p-3">
+                      <div className="text-muted-foreground text-xs">On-Disk Grounding</div>
+                      <div className="mt-1 font-bold text-xl">{latestProof.grounding_pct}%</div>
+                      <div className="text-muted-foreground text-xs">
+                        {latestProof.report.grounding.grounded_files}/{latestProof.report.grounding.total_findings} files verified
+                      </div>
+                    </div>
+                    <div className="rounded-lg border p-3">
+                      <div className="text-muted-foreground text-xs">Audit Hash-Chain</div>
+                      <div className="mt-1">
+                        <Pill
+                          text={latestProof.audit_chain_verified ? "VERIFIED" : "UNVERIFIED"}
+                          cls={latestProof.audit_chain_verified ? GRADE_STYLE.A : GRADE_STYLE.D}
+                        />
+                      </div>
+                      <div className="mt-1 text-muted-foreground text-xs">
+                        {latestProof.report.audit_chain_event_count} events checked
+                      </div>
+                    </div>
+                    <div className="rounded-lg border p-3">
+                      <div className="text-muted-foreground text-xs">Proof SHA-256 Digest</div>
+                      <div className="mt-1 break-all font-mono text-xs">{latestProof.proof_sha256.slice(0, 24)}…</div>
+                      <div className="text-muted-foreground text-xs">
+                        {latestProof.git_commit_sha ? `HEAD ${latestProof.git_commit_sha.slice(0, 10)}` : "No Git repo bound"}
+                      </div>
+                    </div>
+                  </div>
+
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead>Capability</TableHead>
+                        <TableHead>Status</TableHead>
+                        <TableHead>Evidence</TableHead>
+                        <TableHead>Details</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {latestProof.report.capabilities.map((cap) => {
+                        const cls =
+                          cap.status === "EXECUTED"
+                            ? GRADE_STYLE.A
+                            : cap.status === "PARTIAL"
+                              ? GRADE_STYLE.C
+                              : cap.status === "NOT_APPLICABLE"
+                                ? "bg-slate-500/15 text-slate-600 dark:text-slate-400"
+                                : GRADE_STYLE.F;
+                        return (
+                          <TableRow key={cap.id}>
+                            <TableCell className="font-medium text-sm">{cap.name}</TableCell>
+                            <TableCell>
+                              <Pill text={cap.status} cls={cls} />
+                            </TableCell>
+                            <TableCell className="font-mono text-xs">{cap.evidence_count}</TableCell>
+                            <TableCell className="text-muted-foreground text-xs">{cap.detail}</TableCell>
+                          </TableRow>
+                        );
+                      })}
+                    </TableBody>
+                  </Table>
+
+                  {(latestProof.report.manual_checks?.length ?? 0) > 0 && (
+                    <div className="rounded-md border p-3">
+                      <div className="mb-1.5 font-medium text-xs">Manual Verification Checklist</div>
+                      <ul className="space-y-1 font-mono text-muted-foreground text-xs">
+                        {latestProof.report.manual_checks.map((ch, idx) => (
+                          <li key={idx}>• {ch}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <p className="py-4 text-center text-muted-foreground text-sm">
+                  No execution proof generated yet. Click &ldquo;{t("compliance.generateProofBtn")}&rdquo; to sign a tamper-evident capability coverage certificate.
+                </p>
+              )}
             </CardContent>
           </Card>
         </TabsContent>

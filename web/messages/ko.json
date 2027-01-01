@@ -4241,7 +4241,11 @@
       "postureTitle": "OWASP ASVS v4.0.3 및 CWE Top 25 태세",
       "downloadMd": "Markdown 보고서 다운로드",
       "sbomTitle": "CycloneDX 1.5 SBOM 생성 및 가져오기",
-      "sbomDesc": "go.mod, package.json, requirements.txt, Cargo.toml에서 CycloneDX 1.5 SBOM을 생성하거나 외부 SBOM을 가져옵니다."
+      "sbomDesc": "go.mod, package.json, requirements.txt, Cargo.toml에서 CycloneDX 1.5 SBOM을 생성하거나 외부 SBOM을 가져옵니다.",
+      "proofTitle": "Audit Execution Proof & Capability Coverage",
+      "proofDesc": "Tamper-evident SHA-256 verification certificate proving which framework modules executed, were not applicable, or were skipped, with on-disk grounding and hash-chain verification.",
+      "generateProofBtn": "Generate Execution Proof",
+      "downloadProofMd": "Download Proof Markdown"
     }
   }
 }
