@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -17,6 +18,12 @@ import (
 	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
 )
+
+// witnessExecAllowed requires explicit operator opt-in before running
+// dynamically supplied witness test code via HTTP API or agent tools.
+func witnessExecAllowed() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("ARTEX_ALLOW_WITNESS_EXEC")), "true")
+}
 
 // analysisTools exposes the enterprise AppSec analysis modules as deterministic
 // host tools bound to the specialist agents (sast_auditor, binary_triage_analyst,
@@ -97,17 +104,40 @@ func (s *Server) seedAnalysisTools() {
 	}
 }
 
-// resolveAnalysisPath resolves a workspace-relative path against s.m.dir when
-// relative, or accepts an explicit path when absolute.
+// resolveAnalysisPath resolves a relative or absolute path strictly inside
+// the configured workspace root (s.m.dir), enforcing canonical EvalSymlinks
+// containment so analysis tools and APIs can never read or traverse arbitrary
+// host files outside the workspace jail. Returns "" when rejected.
 func (s *Server) resolveAnalysisPath(p string) string {
 	p = strings.TrimSpace(p)
 	if p == "" {
 		return ""
 	}
-	if filepath.IsAbs(p) || s.m == nil || s.m.dir == "" {
-		return p
+	if s.m == nil || strings.TrimSpace(s.m.dir) == "" {
+		return ""
 	}
-	return filepath.Join(s.m.dir, p)
+	base, err := filepath.Abs(filepath.Clean(s.m.dir))
+	if err != nil {
+		return ""
+	}
+	realBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		realBase = base
+	}
+	var candidate string
+	if filepath.IsAbs(p) {
+		candidate = filepath.Clean(p)
+	} else {
+		candidate = filepath.Clean(filepath.Join(realBase, p))
+	}
+	if !isWithinRoot(realBase, candidate) {
+		return ""
+	}
+	resolved, ok := resolveExistingOrParent(realBase, candidate)
+	if !ok {
+		return ""
+	}
+	return resolved
 }
 
 // ---- SAST tools ----
@@ -838,6 +868,9 @@ func (s *Server) toolWitnessVerifyFinding() actool.CoreTool {
 			"unified_diff":     strParam("Optional candidate fix unified diff for full Red -> Green VERIFIED_FIXED proof"),
 		}, "repo_dir", "test_file_path", "test_code"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			if !witnessExecAllowed() {
+				return actool.Errorf("witness code execution is disabled by default; set ARTEX_ALLOW_WITNESS_EXEC=true inside a sandboxed deployment to enable"), nil
+			}
 			var a struct {
 				SASTIssueID    *int64   `json:"sast_issue_id"`
 				RepoDir        string   `json:"repo_dir"`
@@ -852,8 +885,12 @@ func (s *Server) toolWitnessVerifyFinding() actool.CoreTool {
 			if err := json.Unmarshal(in, &a); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
+			resolvedRepo := s.resolveAnalysisPath(a.RepoDir)
+			if resolvedRepo == "" {
+				return actool.Errorf("repo_dir is outside the configured workspace jail"), nil
+			}
 			res, err := witness.RunWitness(ctx, witness.WitnessRequest{
-				RepoDir:        s.resolveAnalysisPath(a.RepoDir),
+				RepoDir:        resolvedRepo,
 				FindingRef:     a.FindingRef,
 				FindingTitle:   a.FindingTitle,
 				TargetFilePath: a.TargetFilePath,

@@ -462,9 +462,14 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	for k, v := range spec.Headers {
 		req.Header.Set(k, renderTemplate(v, params, identity))
 	}
-	client := &http.Client{Timeout: timeoutOr(spec.TimeoutMs, 30000)}
-	if tr := s.httpProxyTransport(spec); tr != nil {
-		client.Transport = tr
+	tr, err := s.httpProxyTransport(spec)
+	if err != nil {
+		return actool.Errorf("proxy configuration invalid: " + err.Error()), nil
+	}
+	client := &http.Client{
+		Timeout:       timeoutOr(spec.TimeoutMs, 30000),
+		Transport:     tr,
+		CheckRedirect: blockCrossOriginRedirects,
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -477,25 +482,33 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	return actool.Text(actool.Capture(tc, string(b))), nil
 }
 
-// httpProxyTransport builds a Transport for the http tool's proxy config, or nil
-// (direct). use_recording_proxy routes through the recording proxy + trusts its CA.
-func (s *Server) httpProxyTransport(spec httpExec) *http.Transport {
+// httpProxyTransport builds an SSRF-hardened Transport for the http tool.
+// Fails closed if an explicit proxy URL cannot be parsed; direct connections
+// enforce safeSSRFDialContext to block loopback/private/cloud-metadata IPs.
+func (s *Server) httpProxyTransport(spec httpExec) (*http.Transport, error) {
 	proxyStr := strings.TrimSpace(spec.Proxy)
 	var caFile string
-	if spec.UseRecordingProxy {
+	if spec.UseRecordingProxy && s.m != nil {
 		if addr := s.m.ProxyAddr(); addr != "" {
 			proxyStr = "http://" + addr
 			caFile = s.m.ProxyCACert()
 		}
 	}
+	tr := &http.Transport{
+		DialContext: safeSSRFDialContext(false),
+	}
 	if proxyStr == "" {
-		return nil
+		return tr, nil
 	}
 	pu, err := url.Parse(proxyStr)
-	if err != nil {
-		return nil
+	if err != nil || pu.Scheme == "" || pu.Host == "" {
+		return nil, fmt.Errorf("invalid proxy URL %q", proxyStr)
 	}
-	tr := &http.Transport{Proxy: http.ProxyURL(pu)}
+	tr.Proxy = http.ProxyURL(pu)
+	// When using the local recording proxy explicitly, allow dialing the proxy itself.
+	if spec.UseRecordingProxy {
+		tr.DialContext = safeSSRFDialContext(true)
+	}
 	if caFile != "" {
 		if pem, err := os.ReadFile(caFile); err == nil {
 			pool := x509.NewCertPool()
@@ -504,7 +517,7 @@ func (s *Server) httpProxyTransport(spec httpExec) *http.Transport {
 			}
 		}
 	}
-	return tr
+	return tr, nil
 }
 
 // ---------- helpers ----------
@@ -514,13 +527,30 @@ func identity(s string) string { return s }
 // shellQuote single-quotes a value for safe shell interpolation.
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
-// renderTemplate replaces {name} placeholders with each param's rendered value.
+// renderTemplate replaces {name} placeholders in a single pass so substituted
+// parameter values containing "{other}" are never re-expanded (preventing
+// second-order shell-quoting escape).
 func renderTemplate(tmpl string, params map[string]any, quote func(string) string) string {
-	out := tmpl
-	for k, v := range params {
-		out = strings.ReplaceAll(out, "{"+k+"}", quote(valToStr(v)))
+	if len(params) == 0 || !strings.ContainsRune(tmpl, '{') {
+		return tmpl
 	}
-	return out
+	var sb strings.Builder
+	sb.Grow(len(tmpl))
+	for i := 0; i < len(tmpl); {
+		if tmpl[i] == '{' {
+			if end := strings.IndexByte(tmpl[i+1:], '}'); end > 0 {
+				key := tmpl[i+1 : i+1+end]
+				if val, ok := params[key]; ok {
+					sb.WriteString(quote(valToStr(val)))
+					i += end + 2
+					continue
+				}
+			}
+		}
+		sb.WriteByte(tmpl[i])
+		i++
+	}
+	return sb.String()
 }
 
 // valToStr renders a param value: scalars as-is, arrays/objects as compact JSON.

@@ -2058,11 +2058,20 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	// Resolve API key: form input > profile stored key.
+	// Resolve API key with strict origin pinning so stored profile keys are
+	// never transmitted when a caller overrides base_url to another origin.
 	apiKey := strings.TrimSpace(req.APIKey)
+	baseURL := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
 	if apiKey == "" && req.ProfileID != nil {
 		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
+			if baseURL != "" && strings.TrimSpace(p.BaseURL) != "" && !sameOriginURL(baseURL, p.BaseURL) {
+				writeJSON(w, 200, map[string]any{"ok": false, "error": "refusing to send stored profile API key to a different base_url origin; supply api_key explicitly"})
+				return
+			}
 			apiKey = p.APIKey
+			if baseURL == "" {
+				baseURL = strings.TrimRight(strings.TrimSpace(p.BaseURL), "/")
+			}
 		}
 	}
 	if apiKey == "" {
@@ -2070,7 +2079,6 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	baseURL := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
 	provider := strings.TrimSpace(req.Provider)
 
 	// Candidate endpoints to try in order. Some Anthropic-compatible providers
@@ -2119,14 +2127,23 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Build HTTP client with optional proxy.
-	transport := &http.Transport{}
-	if p := strings.TrimSpace(req.Proxy); p != "" {
-		if pu, err := url.Parse(p); err == nil {
-			transport.Proxy = http.ProxyURL(pu)
-		}
+	// Build SSRF-hardened HTTP client with optional proxy and no cross-origin redirects.
+	transport := &http.Transport{
+		DialContext: safeSSRFDialContext(false),
 	}
-	client := &http.Client{Transport: transport, Timeout: 30 * time.Second}
+	if p := strings.TrimSpace(req.Proxy); p != "" {
+		pu, err := url.Parse(p)
+		if err != nil || pu.Scheme == "" || pu.Host == "" {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": "invalid proxy URL"})
+			return
+		}
+		transport.Proxy = http.ProxyURL(pu)
+	}
+	client := &http.Client{
+		Transport:     transport,
+		Timeout:       30 * time.Second,
+		CheckRedirect: blockCrossOriginRedirects,
+	}
 
 	// Try each candidate; return the first that yields a non-empty model list.
 	var lastErr string
