@@ -2155,4 +2155,57 @@ CREATE TABLE IF NOT EXISTS audit_execution_proofs (
 );
 CREATE INDEX IF NOT EXISTS idx_audit_execution_proofs_tenant_time ON audit_execution_proofs(tenant_id, id DESC);
 
+-- U.7 Incremental Content-Hash Audit Cache & Multi-Trial Benchmarks (1..3 runs)
+CREATE TABLE IF NOT EXISTS audit_file_cache (
+    id               BIGSERIAL PRIMARY KEY,
+    tenant_id        TEXT NOT NULL DEFAULT 'default',
+    cache_key        TEXT NOT NULL,
+    namespace        TEXT NOT NULL,
+    mode             TEXT NOT NULL DEFAULT 'incremental' CHECK (mode IN ('incremental','benchmark')),
+    trial_index      INTEGER NOT NULL DEFAULT 0 CHECK (trial_index BETWEEN 0 AND 3),
+    repo_fingerprint TEXT NOT NULL DEFAULT '',
+    rel_path         TEXT NOT NULL,
+    file_sha256      TEXT NOT NULL,
+    model            TEXT NOT NULL,
+    reasoning_effort TEXT NOT NULL DEFAULT 'default',
+    prompt_version   TEXT NOT NULL DEFAULT 'v1',
+    findings_json    JSONB NOT NULL DEFAULT '[]'::jsonb,
+    findings_count   INTEGER NOT NULL DEFAULT 0,
+    high_count       INTEGER NOT NULL DEFAULT 0,
+    medium_count     INTEGER NOT NULL DEFAULT 0,
+    low_count        INTEGER NOT NULL DEFAULT 0,
+    prompt_tokens    BIGINT NOT NULL DEFAULT 0,
+    output_tokens    BIGINT NOT NULL DEFAULT 0,
+    cost_usd         DOUBLE PRECISION NOT NULL DEFAULT 0,
+    created_by       TEXT NOT NULL DEFAULT '',
+    audited_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (tenant_id, cache_key)
+);
+CREATE INDEX IF NOT EXISTS idx_audit_file_cache_lookup ON audit_file_cache(tenant_id, namespace, model, rel_path);
 
+CREATE TABLE IF NOT EXISTS audit_benchmark_runs (
+    id                    BIGSERIAL PRIMARY KEY,
+    tenant_id             TEXT NOT NULL DEFAULT 'default',
+    project_name          TEXT NOT NULL,
+    repo_commit_sha       TEXT NOT NULL DEFAULT '',
+    provider              TEXT NOT NULL,
+    model                 TEXT NOT NULL,
+    reasoning_effort      TEXT NOT NULL DEFAULT 'default',
+    trial_index           INTEGER NOT NULL CHECK (trial_index BETWEEN 1 AND 3),
+    files_audited         INTEGER NOT NULL DEFAULT 0,
+    findings_count        INTEGER NOT NULL DEFAULT 0,
+    high_findings_count   INTEGER NOT NULL DEFAULT 0,
+    grounded_pct          DOUBLE PRECISION NOT NULL DEFAULT 0,
+    witness_confirmed_pct DOUBLE PRECISION NOT NULL DEFAULT 0,
+    patch_pass_rate_pct   DOUBLE PRECISION NOT NULL DEFAULT 0,
+    latency_ms            BIGINT NOT NULL DEFAULT 0,
+    prompt_tokens         BIGINT NOT NULL DEFAULT 0,
+    billed_output_tokens  BIGINT NOT NULL DEFAULT 0,
+    thinking_tokens       BIGINT NOT NULL DEFAULT 0,
+    cost_usd              DOUBLE PRECISION NOT NULL DEFAULT 0,
+    proof_sha256          TEXT NOT NULL DEFAULT '',
+    created_by            TEXT NOT NULL DEFAULT '',
+    recorded_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (tenant_id, project_name, repo_commit_sha, model, reasoning_effort, trial_index)
+);
+CREATE INDEX IF NOT EXISTS idx_audit_benchmark_runs_project_model ON audit_benchmark_runs(tenant_id, project_name, model, trial_index);

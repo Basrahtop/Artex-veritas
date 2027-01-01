@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/analysis/binforensics"
+	"github.com/Autumn-27/artex/analysis/cache"
 	"github.com/Autumn-27/artex/analysis/compliance"
 	"github.com/Autumn-27/artex/analysis/intelqa"
 	"github.com/Autumn-27/artex/analysis/patch"
@@ -1308,3 +1309,253 @@ func (d *DB) CountPatchRuns() (int, error) {
 	}
 	return n, nil
 }
+
+// ---- U.7 Incremental Audit Cache & Multi-Trial Benchmark Persistence ----
+
+type AuditCacheStats struct {
+	IncrementalEntries int     `json:"incremental_entries"`
+	BenchmarkEntries   int     `json:"benchmark_entries"`
+	DistinctModels     int     `json:"distinct_models"`
+	TotalCachedCostUSD float64 `json:"total_cached_cost_usd"`
+}
+
+type BenchmarkTrialRecord struct {
+	ID        int64                       `json:"id"`
+	Metrics   cache.BenchmarkTrialMetrics `json:"metrics"`
+	CreatedBy string                      `json:"created_by"`
+}
+
+// LookupAuditFileCache resolves a batch of SHA-256 cache keys from audit_file_cache
+// in chunks so incremental delta planning stays fast and driver-agnostic.
+func (d *DB) LookupAuditFileCache(cacheKeys []string) (map[string]cache.CachedFileRecord, error) {
+	out := make(map[string]cache.CachedFileRecord, len(cacheKeys))
+	if len(cacheKeys) == 0 {
+		return out, nil
+	}
+	const chunkSize = 400
+	for start := 0; start < len(cacheKeys); start += chunkSize {
+		end := start + chunkSize
+		if end > len(cacheKeys) {
+			end = len(cacheKeys)
+		}
+		chunk := cacheKeys[start:end]
+		placeholders := make([]string, len(chunk))
+		args := make([]any, 0, len(chunk)+1)
+		args = append(args, DefaultTenant)
+		for i, k := range chunk {
+			placeholders[i] = fmt.Sprintf("$%d", i+2)
+			args = append(args, k)
+		}
+		q := fmt.Sprintf(`
+SELECT cache_key, namespace, mode, trial_index, repo_fingerprint, rel_path, file_sha256,
+       model, reasoning_effort, prompt_version, findings_json, findings_count,
+       high_count, medium_count, low_count, prompt_tokens, output_tokens, cost_usd, audited_at
+FROM audit_file_cache
+WHERE tenant_id = $1 AND cache_key IN (%s)`, strings.Join(placeholders, ","))
+		rows, err := d.Query(q, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var r cache.CachedFileRecord
+			var modeStr string
+			var rawFindings []byte
+			if err := rows.Scan(
+				&r.CacheKey, &r.Namespace, &modeStr, &r.TrialIndex, &r.RepoFingerprint, &r.RelPath,
+				&r.FileSHA256, &r.Model, &r.ReasoningEffort, &r.PromptVersion, &rawFindings,
+				&r.FindingsCount, &r.HighCount, &r.MediumCount, &r.LowCount,
+				&r.PromptTokens, &r.OutputTokens, &r.CostUSD, &r.AuditedAt,
+			); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			r.Mode = cache.CacheMode(modeStr)
+			r.FindingsJSON = json.RawMessage(rawFindings)
+			out[r.CacheKey] = r
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+	return out, nil
+}
+
+// UpsertAuditFileCache records or refreshes a single file's content-addressed
+// audit cache entry in its isolated mode/trial namespace.
+func (d *DB) UpsertAuditFileCache(rec cache.CachedFileRecord, actor string) error {
+	mode := rec.Mode
+	if mode == "" {
+		mode = cache.ModeIncremental
+	}
+	key, ns, err := cache.BuildCacheKey(cache.KeyInput{
+		Mode:            mode,
+		TrialIndex:      rec.TrialIndex,
+		RelPath:         rec.RelPath,
+		FileSHA256:      rec.FileSHA256,
+		Model:           rec.Model,
+		ReasoningEffort: rec.ReasoningEffort,
+		PromptVersion:   rec.PromptVersion,
+	})
+	if err != nil {
+		return err
+	}
+	if rec.CacheKey == "" {
+		rec.CacheKey = key
+	}
+	if rec.Namespace == "" {
+		rec.Namespace = ns
+	}
+	findings := rec.FindingsJSON
+	if len(findings) == 0 {
+		findings = json.RawMessage(`[]`)
+	}
+	effort := strings.TrimSpace(rec.ReasoningEffort)
+	if effort == "" {
+		effort = "default"
+	}
+	pver := strings.TrimSpace(rec.PromptVersion)
+	if pver == "" {
+		pver = cache.DefaultPromptVersion
+	}
+	_, err = d.Exec(`
+INSERT INTO audit_file_cache(
+  tenant_id, cache_key, namespace, mode, trial_index, repo_fingerprint, rel_path,
+  file_sha256, model, reasoning_effort, prompt_version, findings_json,
+  findings_count, high_count, medium_count, low_count, prompt_tokens, output_tokens,
+  cost_usd, created_by, audited_at
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,now())
+ON CONFLICT (tenant_id, cache_key) DO UPDATE SET
+  findings_json  = EXCLUDED.findings_json,
+  findings_count = EXCLUDED.findings_count,
+  high_count     = EXCLUDED.high_count,
+  medium_count   = EXCLUDED.medium_count,
+  low_count      = EXCLUDED.low_count,
+  prompt_tokens  = EXCLUDED.prompt_tokens,
+  output_tokens  = EXCLUDED.output_tokens,
+  cost_usd       = EXCLUDED.cost_usd,
+  audited_at     = now()`,
+		DefaultTenant, rec.CacheKey, rec.Namespace, string(mode), rec.TrialIndex,
+		strings.TrimSpace(rec.RepoFingerprint), rec.RelPath, rec.FileSHA256, rec.Model,
+		effort, pver, findings, rec.FindingsCount, rec.HighCount, rec.MediumCount,
+		rec.LowCount, rec.PromptTokens, rec.OutputTokens, rec.CostUSD, actor,
+	)
+	return err
+}
+
+func (d *DB) GetAuditCacheStats() (AuditCacheStats, error) {
+	var st AuditCacheStats
+	err := d.QueryRow(`
+SELECT
+  COALESCE(SUM(CASE WHEN mode = 'incremental' THEN 1 ELSE 0 END), 0),
+  COALESCE(SUM(CASE WHEN mode = 'benchmark' THEN 1 ELSE 0 END), 0),
+  COUNT(DISTINCT model),
+  COALESCE(SUM(cost_usd), 0)
+FROM audit_file_cache
+WHERE tenant_id = $1`, DefaultTenant).Scan(
+		&st.IncrementalEntries, &st.BenchmarkEntries, &st.DistinctModels, &st.TotalCachedCostUSD,
+	)
+	return st, err
+}
+
+// SaveBenchmarkTrial persists one verified benchmark trial (trial_index 1..3).
+func (d *DB) SaveBenchmarkTrial(tr cache.BenchmarkTrialMetrics, actor string) (*BenchmarkTrialRecord, error) {
+	if strings.TrimSpace(tr.ProjectName) == "" || strings.TrimSpace(tr.Model) == "" {
+		return nil, errors.New("project_name and model are required")
+	}
+	if tr.TrialIndex < 1 || tr.TrialIndex > cache.MaxBenchmarkTrials {
+		return nil, fmt.Errorf("trial_index must be in [1, %d]", cache.MaxBenchmarkTrials)
+	}
+	effort := strings.TrimSpace(tr.ReasoningEffort)
+	if effort == "" {
+		effort = "default"
+	}
+	var id int64
+	var recordedAt time.Time
+	err := d.QueryRow(`
+INSERT INTO audit_benchmark_runs(
+  tenant_id, project_name, repo_commit_sha, provider, model, reasoning_effort,
+  trial_index, files_audited, findings_count, high_findings_count, grounded_pct,
+  witness_confirmed_pct, patch_pass_rate_pct, latency_ms, prompt_tokens,
+  billed_output_tokens, thinking_tokens, cost_usd, proof_sha256, created_by
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
+ON CONFLICT (tenant_id, project_name, repo_commit_sha, model, reasoning_effort, trial_index) DO UPDATE SET
+  files_audited         = EXCLUDED.files_audited,
+  findings_count        = EXCLUDED.findings_count,
+  high_findings_count   = EXCLUDED.high_findings_count,
+  grounded_pct          = EXCLUDED.grounded_pct,
+  witness_confirmed_pct = EXCLUDED.witness_confirmed_pct,
+  patch_pass_rate_pct   = EXCLUDED.patch_pass_rate_pct,
+  latency_ms            = EXCLUDED.latency_ms,
+  prompt_tokens         = EXCLUDED.prompt_tokens,
+  billed_output_tokens  = EXCLUDED.billed_output_tokens,
+  thinking_tokens       = EXCLUDED.thinking_tokens,
+  cost_usd              = EXCLUDED.cost_usd,
+  proof_sha256          = EXCLUDED.proof_sha256,
+  recorded_at           = now()
+RETURNING id, recorded_at`,
+		DefaultTenant, strings.TrimSpace(tr.ProjectName), strings.TrimSpace(tr.RepoCommitSHA),
+		strings.TrimSpace(tr.Provider), strings.TrimSpace(tr.Model), effort,
+		tr.TrialIndex, tr.FilesAudited, tr.FindingsCount, tr.HighFindingsCount,
+		tr.GroundedPct, tr.WitnessConfirmedPct, tr.PatchPassRatePct, tr.LatencyMs,
+		tr.PromptTokens, tr.BilledOutputTokens, tr.ThinkingTokens, tr.CostUSD,
+		strings.TrimSpace(tr.ProofSHA256), actor,
+	).Scan(&id, &recordedAt)
+	if err != nil {
+		return nil, err
+	}
+	tr.ReasoningEffort = effort
+	tr.RecordedAt = recordedAt
+	return &BenchmarkTrialRecord{ID: id, Metrics: tr, CreatedBy: actor}, nil
+}
+
+func (d *DB) ListBenchmarkTrials(projectName, model string, limit int) ([]BenchmarkTrialRecord, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 60
+	}
+	var conds []string
+	args := []any{DefaultTenant}
+	conds = append(conds, "tenant_id = $1")
+	if p := strings.TrimSpace(projectName); p != "" {
+		args = append(args, p)
+		conds = append(conds, fmt.Sprintf("project_name = $%d", len(args)))
+	}
+	if m := strings.TrimSpace(model); m != "" {
+		args = append(args, m)
+		conds = append(conds, fmt.Sprintf("model = $%d", len(args)))
+	}
+	args = append(args, limit)
+	q := fmt.Sprintf(`
+SELECT id, project_name, repo_commit_sha, provider, model, reasoning_effort,
+       trial_index, files_audited, findings_count, high_findings_count, grounded_pct,
+       witness_confirmed_pct, patch_pass_rate_pct, latency_ms, prompt_tokens,
+       billed_output_tokens, thinking_tokens, cost_usd, proof_sha256, created_by, recorded_at
+FROM audit_benchmark_runs
+WHERE %s
+ORDER BY project_name ASC, model ASC, trial_index ASC
+LIMIT $%d`, strings.Join(conds, " AND "), len(args))
+	rows, err := d.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []BenchmarkTrialRecord{}
+	for rows.Next() {
+		var r BenchmarkTrialRecord
+		if err := rows.Scan(
+			&r.ID, &r.Metrics.ProjectName, &r.Metrics.RepoCommitSHA, &r.Metrics.Provider,
+			&r.Metrics.Model, &r.Metrics.ReasoningEffort, &r.Metrics.TrialIndex,
+			&r.Metrics.FilesAudited, &r.Metrics.FindingsCount, &r.Metrics.HighFindingsCount,
+			&r.Metrics.GroundedPct, &r.Metrics.WitnessConfirmedPct, &r.Metrics.PatchPassRatePct,
+			&r.Metrics.LatencyMs, &r.Metrics.PromptTokens, &r.Metrics.BilledOutputTokens,
+			&r.Metrics.ThinkingTokens, &r.Metrics.CostUSD, &r.Metrics.ProofSHA256,
+			&r.CreatedBy, &r.Metrics.RecordedAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
