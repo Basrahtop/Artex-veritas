@@ -19,18 +19,18 @@ const MaxSBOMBytes = 16 << 20 // 16 MiB
 
 // CycloneDXBOM represents a valid CycloneDX 1.5 JSON Software Bill of Materials.
 type CycloneDXBOM struct {
-	BOMFormat       string                  `json:"bomFormat"`
-	SpecVersion     string                  `json:"specVersion"`
-	SerialNumber    string                  `json:"serialNumber"`
-	Version         int                     `json:"version"`
-	Metadata        CycloneDXMetadata       `json:"metadata"`
-	Components      []CycloneDXComponent    `json:"components"`
-	Vulnerabilities []CycloneDXVuln         `json:"vulnerabilities,omitempty"`
+	BOMFormat       string               `json:"bomFormat"`
+	SpecVersion     string               `json:"specVersion"`
+	SerialNumber    string               `json:"serialNumber"`
+	Version         int                  `json:"version"`
+	Metadata        CycloneDXMetadata    `json:"metadata"`
+	Components      []CycloneDXComponent `json:"components"`
+	Vulnerabilities []CycloneDXVuln      `json:"vulnerabilities,omitempty"`
 }
 
 type CycloneDXMetadata struct {
-	Timestamp string               `json:"timestamp"`
-	Component *CycloneDXComponent  `json:"component,omitempty"`
+	Timestamp string              `json:"timestamp"`
+	Component *CycloneDXComponent `json:"component,omitempty"`
 }
 
 type CycloneDXComponent struct {
@@ -199,18 +199,60 @@ func GenerateCycloneDX(repoDir, projectName string) (*CycloneDXBOM, *SBOMSummary
 		components = append(components, c)
 	}
 
-	for _, c := range parseGoMod(filepath.Join(real, "go.mod")) {
-		add(c)
+	// Walk root and workspace subdirectories (up to depth 3) so pnpm/npm/yarn/Go
+	// monorepos report their complete dependency inventory across all apps and
+	// packages, skipping vendored or generated folders.
+	skipDirs := map[string]bool{
+		".git": true, "node_modules": true, ".next": true, "dist": true,
+		"build": true, "out": true, "vendor": true, ".venv": true,
+		"venv": true, "target": true, "__pycache__": true, ".turbo": true,
 	}
-	for _, c := range parsePackageJSON(filepath.Join(real, "package.json")) {
-		add(c)
-	}
-	for _, c := range parseRequirementsTxt(filepath.Join(real, "requirements.txt")) {
-		add(c)
-	}
-	for _, c := range parseCargoToml(filepath.Join(real, "Cargo.toml")) {
-		add(c)
-	}
+	const maxManifests = 120
+	scannedManifests := 0
+	_ = filepath.WalkDir(real, func(path string, d os.DirEntry, werr error) error {
+		if werr != nil {
+			return nil
+		}
+		rel, err := filepath.Rel(real, path)
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if rel != "." && skipDirs[d.Name()] {
+				return filepath.SkipDir
+			}
+			if rel != "." && strings.Count(filepath.ToSlash(rel), "/") >= 3 {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if scannedManifests >= maxManifests {
+			return filepath.SkipAll
+		}
+		switch d.Name() {
+		case "go.mod":
+			scannedManifests++
+			for _, c := range parseGoMod(path) {
+				add(c)
+			}
+		case "package.json":
+			scannedManifests++
+			for _, c := range parsePackageJSON(path) {
+				add(c)
+			}
+		case "requirements.txt":
+			scannedManifests++
+			for _, c := range parseRequirementsTxt(path) {
+				add(c)
+			}
+		case "Cargo.toml":
+			scannedManifests++
+			for _, c := range parseCargoToml(path) {
+				add(c)
+			}
+		}
+		return nil
+	})
 
 	sort.Slice(components, func(i, j int) bool {
 		if components[i].PURL != components[j].PURL {

@@ -90,3 +90,23 @@ func TestGenerateAndParseCycloneDX(t *testing.T) {
 		t.Fatal("expected error for non-CycloneDX format")
 	}
 }
+
+func TestGenerateCycloneDXMonorepoWorkspaces(t *testing.T) {
+	repo := t.TempDir()
+	_ = os.WriteFile(filepath.Join(repo, "package.json"), []byte(`{"devDependencies":{"vitest":"^3.2.4"}}`), 0o644)
+	_ = os.MkdirAll(filepath.Join(repo, "apps", "api"), 0o755)
+	_ = os.WriteFile(filepath.Join(repo, "apps", "api", "package.json"), []byte(`{"dependencies":{"hono":"^4.7.0","zod":"^3.24.0"}}`), 0o644)
+	_ = os.MkdirAll(filepath.Join(repo, "packages", "db"), 0o755)
+	_ = os.WriteFile(filepath.Join(repo, "packages", "db", "package.json"), []byte(`{"dependencies":{"drizzle-orm":"^0.45.2"}}`), 0o644)
+	// Ensure node_modules manifests are ignored.
+	_ = os.MkdirAll(filepath.Join(repo, "node_modules", "ignored-pkg"), 0o755)
+	_ = os.WriteFile(filepath.Join(repo, "node_modules", "ignored-pkg", "package.json"), []byte(`{"dependencies":{"should-not-appear":"1.0.0"}}`), 0o644)
+
+	bom, sum, err := GenerateCycloneDX(repo, "monorepo-test")
+	if err != nil {
+		t.Fatalf("GenerateCycloneDX: %v", err)
+	}
+	if sum.ComponentCount != 4 {
+		t.Fatalf("expected 4 monorepo components (excluding node_modules), got %d: %+v", sum.ComponentCount, bom.Components)
+	}
+}
