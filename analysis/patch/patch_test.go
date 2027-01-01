@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestValidateUnifiedDiffSafety(t *testing.T) {
@@ -199,3 +200,21 @@ func TestLinkWorktreeDependencies(t *testing.T) {
 		}
 	}
 }
+
+func TestRunAllowlistedTestRecoversShebanglessScript(t *testing.T) {
+	binDir := t.TempDir()
+	// Create a shebang-less POSIX sh script named "pnpm" (matching pnpm 11's shim).
+	shimPath := filepath.Join(binDir, "pnpm")
+	if err := os.WriteFile(shimPath, []byte("echo pnpm-shim-ok:$*\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	out, err := runAllowlistedTest(context.Background(), t.TempDir(), 10*time.Second, []string{"pnpm", "--filter", "@org/app", "test"})
+	if err != nil {
+		t.Fatalf("expected shebang-less shim to execute via POSIX sh fallback, got error: %v", err)
+	}
+	if !strings.Contains(out, "pnpm-shim-ok:--filter @org/app test") {
+		t.Fatalf("unexpected shim output: %q", out)
+	}
+}
+

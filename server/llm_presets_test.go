@@ -24,7 +24,7 @@ func TestLLMPresetsCatalog(t *testing.T) {
 	}
 	seenIDs := map[string]bool{}
 	seenCategories := map[string]bool{}
-	var hasDeepSeekOfficial, hasOpenRouter, hasLocal, hasGeminiHelium, hasGeminiNeon, hasGeminiCarbon bool
+	var hasDeepSeekOfficial, hasDeepSeekPro, hasOpenRouter, hasClaudeSonnet, hasClaudeOpus, hasGPTSol, hasGPTAstra, hasLocal, hasGeminiHelium, hasGeminiNeon, hasGeminiCarbon bool
 	for _, p := range body.Presets {
 		if p.ID == "" || p.Name == "" || p.BaseURL == "" || p.Model == "" {
 			t.Fatalf("incomplete preset: %+v", p)
@@ -34,8 +34,8 @@ func TestLLMPresetsCatalog(t *testing.T) {
 		}
 		seenIDs[p.ID] = true
 		seenCategories[p.Category] = true
-		if p.ContextWindowK < 32 || p.ContextWindowK > 1000 {
-			t.Fatalf("preset %s context window %d out of [32, 1000]", p.ID, p.ContextWindowK)
+		if p.ContextWindowK < 32 || p.ContextWindowK > 2000 {
+			t.Fatalf("preset %s context window %d out of [32, 2000]", p.ID, p.ContextWindowK)
 		}
 		switch p.ID {
 		case "gemini-helium-official":
@@ -61,8 +61,33 @@ func TestLLMPresetsCatalog(t *testing.T) {
 			}
 		case "deepseek-v4.1-flash-official":
 			hasDeepSeekOfficial = true
-			if p.ContextWindowK != 1000 {
-				t.Fatalf("deepseek official context = %d, want 1000", p.ContextWindowK)
+			if p.Model != "deepseek-flash" || p.ContextWindowK != 1000 || p.InputCostPer1MUSD <= 0 {
+				t.Fatalf("unexpected deepseek flash official preset: %+v", p)
+			}
+		case "deepseek-v4-pro-official":
+			hasDeepSeekPro = true
+			if p.Model != "deepseek-v4-pro" || p.ContextWindowK != 1000 || p.InputCostPer1MUSD <= 0 {
+				t.Fatalf("unexpected deepseek v4 pro official preset: %+v", p)
+			}
+		case "anthropic-claude-openrouter":
+			hasClaudeSonnet = true
+			if p.Model != "anthropic/claude-sonnet-5.6" || p.InputCostPer1MUSD <= 0 {
+				t.Fatalf("unexpected claude sonnet 5.6 preset: %+v", p)
+			}
+		case "anthropic-claude-opus-openrouter":
+			hasClaudeOpus = true
+			if p.Model != "anthropic/claude-opus-5.6" || p.InputCostPer1MUSD <= 0 {
+				t.Fatalf("unexpected claude opus 5.6 preset: %+v", p)
+			}
+		case "openai-gpt-openrouter":
+			hasGPTSol = true
+			if p.Model != "openai/gpt-6.2-sol" || p.InputCostPer1MUSD <= 0 {
+				t.Fatalf("unexpected gpt-6.2-sol preset: %+v", p)
+			}
+		case "openai-gpt-astra-openrouter":
+			hasGPTAstra = true
+			if p.Model != "openai/gpt-6.3-astra" || p.InputCostPer1MUSD <= 0 {
+				t.Fatalf("unexpected gpt-6.3-astra preset: %+v", p)
 			}
 		case "deepseek-v4.1-flash-openrouter":
 			hasOpenRouter = true
@@ -70,9 +95,9 @@ func TestLLMPresetsCatalog(t *testing.T) {
 			hasLocal = true
 		}
 	}
-	if !hasDeepSeekOfficial || !hasOpenRouter || !hasLocal || !hasGeminiHelium || !hasGeminiNeon || !hasGeminiCarbon {
-		t.Fatalf("missing required presets: deepseek=%v openrouter=%v local=%v helium=%v neon=%v carbon=%v",
-			hasDeepSeekOfficial, hasOpenRouter, hasLocal, hasGeminiHelium, hasGeminiNeon, hasGeminiCarbon)
+	if !hasDeepSeekOfficial || !hasDeepSeekPro || !hasOpenRouter || !hasClaudeSonnet || !hasClaudeOpus || !hasGPTSol || !hasGPTAstra || !hasLocal || !hasGeminiHelium || !hasGeminiNeon || !hasGeminiCarbon {
+		t.Fatalf("missing required presets: deepseek=%v deepseekPro=%v openrouter=%v sonnet=%v opus=%v sol=%v astra=%v local=%v helium=%v neon=%v carbon=%v",
+			hasDeepSeekOfficial, hasDeepSeekPro, hasOpenRouter, hasClaudeSonnet, hasClaudeOpus, hasGPTSol, hasGPTAstra, hasLocal, hasGeminiHelium, hasGeminiNeon, hasGeminiCarbon)
 	}
 	for _, cat := range []string{"cloud", "aggregator", "local"} {
 		if !seenCategories[cat] {

@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/Autumn-27/artex/security/policy"
@@ -367,12 +368,7 @@ func VerifyPatch(ctx context.Context, req VerifyRequest) (*VerifyResult, error) 
 	}
 
 	res.TestsRan = true
-	testOut, testErr := sandbox.Run(ctx, sandbox.Request{
-		WorkingDir: workDir,
-		Env:        cleanPatchEnv(),
-		Timeout:    timeout,
-		Argv:       testArgv,
-	})
+	testOut, testErr := runAllowlistedTest(ctx, workDir, timeout, testArgv)
 	res.TestOutput = boundString(testOut, MaxOutputBytes)
 	res.DurationMs = time.Since(start).Milliseconds()
 	if testErr != nil {
@@ -390,6 +386,45 @@ func VerifyPatch(ctx context.Context, req VerifyRequest) (*VerifyResult, error) 
 	res.TestsPassed = true
 	res.RegressionFree = true
 	return res, nil
+}
+
+// runAllowlistedTest executes an already-validated allowlisted test argv inside
+// the sandbox boundary. If execve fails with ENOEXEC (for example, pnpm 11's
+// intentionally shebang-less POSIX sh shim), it retries safely via
+// `sh <resolvedExecutablePath> <args...>` using explicit argv elements (never
+// `sh -c`, avoiding shell interpolation).
+func runAllowlistedTest(ctx context.Context, workDir string, timeout time.Duration, testArgv []string) (string, error) {
+	env := cleanPatchEnv()
+	out, err := sandbox.Run(ctx, sandbox.Request{
+		WorkingDir: workDir,
+		Env:        env,
+		Timeout:    timeout,
+		Argv:       testArgv,
+	})
+	isENOEXEC := isExecFormatError(err) || strings.Contains(strings.ToLower(extractSandboxExitError(out)), "exec format error")
+	if isENOEXEC && len(testArgv) > 0 {
+		if resolved, lerr := exec.LookPath(testArgv[0]); lerr == nil {
+			if shBin, serr := exec.LookPath("sh"); serr == nil {
+				shArgv := make([]string, 0, len(testArgv)+1)
+				shArgv = append(shArgv, shBin, resolved)
+				shArgv = append(shArgv, testArgv[1:]...)
+				return sandbox.Run(ctx, sandbox.Request{
+					WorkingDir: workDir,
+					Env:        env,
+					Timeout:    timeout,
+					Argv:       shArgv,
+				})
+			}
+		}
+	}
+	return out, err
+}
+
+func isExecFormatError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, syscall.ENOEXEC) || strings.Contains(strings.ToLower(err.Error()), "exec format error")
 }
 
 // extractSandboxExitError parses the trailing "[exit: ...]" line emitted by
