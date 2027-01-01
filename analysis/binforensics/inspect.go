@@ -291,7 +291,7 @@ func inspectELF(r *bytes.Reader, raw []byte, rep *ArtifactReport) {
 		switch p.Type {
 		case elf.PT_INTERP:
 			hasInterp = true
-			if p.Filesz > 0 && p.Filesz < 512 && p.Off+p.Filesz <= uint64(len(raw)) {
+			if p.Filesz > 0 && p.Filesz < 512 && p.Off <= uint64(len(raw)) && p.Filesz <= uint64(len(raw))-p.Off {
 				rep.Interpreter = strings.TrimRight(string(raw[p.Off:p.Off+p.Filesz]), "\x00 \t\r\n")
 			}
 		case elf.PT_GNU_STACK:
@@ -321,7 +321,7 @@ func inspectELF(r *bytes.Reader, raw []byte, rep *ArtifactReport) {
 			rep.HasDebugInfo = true
 		}
 		var ent float64
-		if s.Type != elf.SHT_NOBITS && s.Size > 0 && s.Offset+s.Size <= uint64(len(raw)) {
+		if s.Type != elf.SHT_NOBITS && s.Size > 0 && s.Offset <= uint64(len(raw)) && s.Size <= uint64(len(raw))-s.Offset {
 			ent = round2(shannonEntropy(raw[s.Offset : s.Offset+s.Size]))
 		}
 		rep.Sections = append(rep.Sections, SectionInfo{
@@ -616,7 +616,7 @@ func inspectMachO(r *bytes.Reader, raw []byte, rep *ArtifactReport) {
 			rep.HasDebugInfo = true
 		}
 		var ent float64
-		if s.Size > 0 && uint64(s.Offset)+s.Size <= uint64(len(raw)) {
+		if s.Size > 0 && uint64(s.Offset) <= uint64(len(raw)) && s.Size <= uint64(len(raw))-uint64(s.Offset) {
 			ent = round2(shannonEntropy(raw[s.Offset : uint64(s.Offset)+s.Size]))
 		}
 		rep.Sections = append(rep.Sections, SectionInfo{

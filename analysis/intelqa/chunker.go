@@ -155,6 +155,13 @@ func normalizeContent(format, raw string) (string, error) {
 		s = html.UnescapeString(s)
 		return collapseBlankLines(s), nil
 	case "json":
+		const (
+			maxJSONNestingDepth = 32
+			maxNormalizedBytes  = 4 << 20 // 4 MiB output cap
+		)
+		if err := validateJSONDepth(s, maxJSONNestingDepth); err != nil {
+			return "", err
+		}
 		var parsed any
 		if err := json.Unmarshal([]byte(s), &parsed); err != nil {
 			return "", fmt.Errorf("invalid JSON advisory: %w", err)
@@ -163,9 +170,37 @@ func normalizeContent(format, raw string) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		if len(pretty) > maxNormalizedBytes {
+			return "", fmt.Errorf("normalized JSON advisory exceeds %d byte safety limit", maxNormalizedBytes)
+		}
 		return string(pretty), nil
 	default:
 		return collapseBlankLines(s), nil
+	}
+}
+
+func validateJSONDepth(raw string, maxDepth int) error {
+	dec := json.NewDecoder(strings.NewReader(raw))
+	depth := 0
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			if err.Error() == "EOF" {
+				return nil
+			}
+			return fmt.Errorf("invalid JSON advisory: %w", err)
+		}
+		if delim, ok := tok.(json.Delim); ok {
+			switch delim {
+			case '{', '[':
+				depth++
+				if depth > maxDepth {
+					return fmt.Errorf("JSON advisory exceeds maximum nesting depth %d", maxDepth)
+				}
+			case '}', ']':
+				depth--
+			}
+		}
 	}
 }
 

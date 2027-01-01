@@ -217,6 +217,9 @@ func GenerateCycloneDX(repoDir, projectName string) (*CycloneDXBOM, *SBOMSummary
 		if err != nil {
 			return nil
 		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
 		if d.IsDir() {
 			if rel != "." && skipDirs[d.Name()] {
 				return filepath.SkipDir
@@ -230,24 +233,41 @@ func GenerateCycloneDX(repoDir, projectName string) (*CycloneDXBOM, *SBOMSummary
 			return filepath.SkipAll
 		}
 		switch d.Name() {
+		case "go.mod", "package.json", "requirements.txt", "Cargo.toml":
+		default:
+			return nil
+		}
+		resolved, rerr := filepath.EvalSymlinks(path)
+		if rerr != nil {
+			return nil
+		}
+		relCheck, rerr := filepath.Rel(real, resolved)
+		if rerr != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
+			return nil
+		}
+		st, serr := os.Stat(resolved)
+		if serr != nil || st.IsDir() || st.Size() > MaxSBOMBytes {
+			return nil
+		}
+		switch d.Name() {
 		case "go.mod":
 			scannedManifests++
-			for _, c := range parseGoMod(path) {
+			for _, c := range parseGoMod(resolved) {
 				add(c)
 			}
 		case "package.json":
 			scannedManifests++
-			for _, c := range parsePackageJSON(path) {
+			for _, c := range parsePackageJSON(resolved) {
 				add(c)
 			}
 		case "requirements.txt":
 			scannedManifests++
-			for _, c := range parseRequirementsTxt(path) {
+			for _, c := range parseRequirementsTxt(resolved) {
 				add(c)
 			}
 		case "Cargo.toml":
 			scannedManifests++
-			for _, c := range parseCargoToml(path) {
+			for _, c := range parseCargoToml(resolved) {
 				add(c)
 			}
 		}

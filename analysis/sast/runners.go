@@ -399,8 +399,12 @@ func runCodeQL(ctx context.Context, bin, targetDir string, opts ScanOptions, tim
 	if st, err := os.Stat(absDB); err != nil || !st.IsDir() {
 		return nil, "", fmt.Errorf("codeql_db directory not found: %s", absDB)
 	}
-	tmpSarif := filepath.Join(os.TempDir(), fmt.Sprintf("artex-codeql-%d.sarif", time.Now().UnixNano()))
-	defer os.Remove(tmpSarif)
+	tmpDir, err := os.MkdirTemp("", "artex-codeql-*")
+	if err != nil {
+		return nil, "", fmt.Errorf("create temp sarif dir: %w", err)
+	}
+	defer os.RemoveAll(tmpDir)
+	tmpSarif := filepath.Join(tmpDir, "results.sarif")
 	_, runErr := runSandboxedCmd(ctx, targetDir, timeout,
 		bin, "database", "analyze", absDB, "--format=sarif-latest", "--output", tmpSarif)
 	raw, readErr := os.ReadFile(tmpSarif)

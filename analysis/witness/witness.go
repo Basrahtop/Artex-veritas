@@ -300,13 +300,10 @@ func RunWitness(ctx context.Context, req WitnessRequest) (*WitnessResult, error)
 	defer cleanup()
 	res.WorkspaceMode = wsMode
 
-	// Inject the defensive witness test ONLY inside the temporary worktree.
-	dstTestPath := filepath.Join(workDir, filepath.FromSlash(testRel))
-	if err := os.MkdirAll(filepath.Dir(dstTestPath), 0o755); err != nil {
-		return nil, fmt.Errorf("create witness test dir: %w", err)
-	}
-	if err := os.WriteFile(dstTestPath, []byte(req.TestCode), 0o644); err != nil {
-		return nil, fmt.Errorf("write witness test file: %w", err)
+	// Inject the defensive witness test ONLY inside the temporary worktree,
+	// strictly rejecting symlinks along every parent component and the target file.
+	if err := writeWitnessFileSafely(workDir, testRel, []byte(req.TestCode)); err != nil {
+		return nil, err
 	}
 
 	// Step 1: Run defensive witness test on the UNPATCHED isolated workspace.
@@ -526,12 +523,76 @@ func resolveDir(dir string) (string, error) {
 	return real, nil
 }
 
+func hardenedGitArgs(dir string, extra ...string) []string {
+	args := []string{
+		"-C", dir,
+		"-c", "core.hooksPath=/dev/null",
+		"-c", "core.fsmonitor=false",
+		"-c", "protocol.file.allow=never",
+		"-c", "filter.lfs.smudge=",
+		"-c", "filter.lfs.clean=",
+	}
+	return append(args, extra...)
+}
+
+// writeWitnessFileSafely creates parent directories and writes the witness test
+// file strictly inside workDir, rejecting any symlink component along the path
+// or existing symlink at the destination so a repository symlink can never
+// redirect writes outside the isolated worktree.
+func writeWitnessFileSafely(workDir, testRel string, data []byte) error {
+	realRoot, err := filepath.EvalSymlinks(workDir)
+	if err != nil {
+		return fmt.Errorf("resolve worktree root: %w", err)
+	}
+	parts := strings.Split(filepath.ToSlash(testRel), "/")
+	cur := realRoot
+	for i, seg := range parts {
+		if seg == "" || seg == "." || seg == ".." {
+			return fmt.Errorf("invalid path segment %q in witness test path %q", seg, testRel)
+		}
+		cur = filepath.Join(cur, seg)
+		isLast := i == len(parts)-1
+		info, lerr := os.Lstat(cur)
+		if lerr == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("refusing to follow symlink %q inside isolated worktree", filepath.ToSlash(strings.Join(parts[:i+1], "/")))
+			}
+			if !isLast && !info.IsDir() {
+				return fmt.Errorf("non-directory component %q in witness test path", seg)
+			}
+			if isLast && info.IsDir() {
+				return fmt.Errorf("witness test path %q points to a directory", testRel)
+			}
+		} else if os.IsNotExist(lerr) {
+			if !isLast {
+				if err := os.Mkdir(cur, 0o755); err != nil {
+					return fmt.Errorf("create witness test dir: %w", err)
+				}
+			}
+		} else {
+			return fmt.Errorf("inspect witness path %q: %w", seg, lerr)
+		}
+	}
+	parentReal, err := filepath.EvalSymlinks(filepath.Dir(cur))
+	if err != nil {
+		return fmt.Errorf("resolve witness parent dir: %w", err)
+	}
+	relCheck, err := filepath.Rel(realRoot, parentReal)
+	if err != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("witness test parent directory escapes isolated worktree: %q", testRel)
+	}
+	if err := os.WriteFile(cur, data, 0o644); err != nil {
+		return fmt.Errorf("write witness test file: %w", err)
+	}
+	return nil
+}
+
 func gitHeadSHA(ctx context.Context, repoDir string) string {
 	gitBin, err := exec.LookPath("git")
 	if err != nil {
 		return ""
 	}
-	cmd := exec.CommandContext(ctx, gitBin, "-C", repoDir, "rev-parse", "HEAD")
+	cmd := exec.CommandContext(ctx, gitBin, hardenedGitArgs(repoDir, "rev-parse", "HEAD")...)
 	cmd.Env = cleanEnv()
 	out, err := cmd.Output()
 	if err != nil {
@@ -546,16 +607,16 @@ func prepareIsolatedWorkspace(ctx context.Context, repoDir string) (workDir, mod
 		return "", "", nil, fmt.Errorf("create temp workspace: %w", err)
 	}
 	if gitBin, gerr := exec.LookPath("git"); gerr == nil {
-		chk := exec.CommandContext(ctx, gitBin, "-C", repoDir, "rev-parse", "--is-inside-work-tree")
+		chk := exec.CommandContext(ctx, gitBin, hardenedGitArgs(repoDir, "rev-parse", "--is-inside-work-tree")...)
 		chk.Env = cleanEnv()
 		if out, cerr := chk.Output(); cerr == nil && strings.TrimSpace(string(out)) == "true" {
 			wtDir := filepath.Join(tmpBase, "wt")
-			add := exec.CommandContext(ctx, gitBin, "-C", repoDir, "worktree", "add", "--detach", "--quiet", wtDir, "HEAD")
+			add := exec.CommandContext(ctx, gitBin, hardenedGitArgs(repoDir, "worktree", "add", "--detach", "--quiet", wtDir, "HEAD")...)
 			add.Env = cleanEnv()
 			if _, werr := add.CombinedOutput(); werr == nil {
 				linkWorktreeDependencies(repoDir, wtDir)
 				return wtDir, "git-worktree", func() {
-					rm := exec.Command(gitBin, "-C", repoDir, "worktree", "remove", "--force", wtDir)
+					rm := exec.Command(gitBin, hardenedGitArgs(repoDir, "worktree", "remove", "--force", wtDir)...)
 					rm.Env = cleanEnv()
 					_ = rm.Run()
 					_ = os.RemoveAll(tmpBase)
@@ -671,12 +732,12 @@ func applyUnifiedDiff(ctx context.Context, workDir, diff string) (bool, string) 
 	_ = df.Close()
 
 	if gitBin, err := exec.LookPath("git"); err == nil {
-		chk := exec.CommandContext(ctx, gitBin, "-C", workDir, "apply", "--check", "--unsafe-paths", diffPath)
+		chk := exec.CommandContext(ctx, gitBin, hardenedGitArgs(workDir, "apply", "--check", diffPath)...)
 		chk.Env = cleanEnv()
 		if out, err := chk.CombinedOutput(); err != nil {
 			return false, string(out)
 		}
-		app := exec.CommandContext(ctx, gitBin, "-C", workDir, "apply", "--unsafe-paths", "--whitespace=nowarn", diffPath)
+		app := exec.CommandContext(ctx, gitBin, hardenedGitArgs(workDir, "apply", "--whitespace=nowarn", diffPath)...)
 		app.Env = cleanEnv()
 		out, err := app.CombinedOutput()
 		return err == nil, string(out)
@@ -686,13 +747,14 @@ func applyUnifiedDiff(ctx context.Context, workDir, diff string) (bool, string) 
 
 func cleanEnv() []string {
 	raw := os.Environ()
-	env := make([]string, 0, len(raw))
+	env := make([]string, 0, len(raw)+2)
 	for _, kv := range raw {
 		if i := strings.IndexByte(kv, '='); i > 0 && policy.IsSecretEnvName(kv[:i]) {
 			continue
 		}
 		env = append(env, kv)
 	}
+	env = append(env, "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1")
 	return env
 }
 

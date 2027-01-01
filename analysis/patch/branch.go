@@ -149,21 +149,21 @@ func ApplyPatchToNewBranch(ctx context.Context, req ApplyBranchRequest) (*ApplyB
 	}
 
 	// Double-check branch name against Git's own ref format validator.
-	chk := exec.CommandContext(ctx, gitBin, "-C", repoDir, "check-ref-format", "--branch", branchName)
+	chk := exec.CommandContext(ctx, gitBin, hardenedGitArgs(repoDir, "check-ref-format", "--branch", branchName)...)
 	chk.Env = cleanPatchEnv()
 	if out, err := chk.CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("git rejected branch_name %q: %s", branchName, strings.TrimSpace(string(out)))
 	}
 
 	// Fail closed if the target branch already exists — never overwrite it.
-	existsCmd := exec.CommandContext(ctx, gitBin, "-C", repoDir, "show-ref", "--verify", "--quiet", "refs/heads/"+branchName)
+	existsCmd := exec.CommandContext(ctx, gitBin, hardenedGitArgs(repoDir, "show-ref", "--verify", "--quiet", "refs/heads/"+branchName)...)
 	existsCmd.Env = cleanPatchEnv()
 	if err := existsCmd.Run(); err == nil {
 		return nil, fmt.Errorf("branch %q already exists; choose a unique branch name", branchName)
 	}
 
 	// Resolve BaseRef to an immutable commit SHA.
-	revCmd := exec.CommandContext(ctx, gitBin, "-C", repoDir, "rev-parse", "--verify", baseRef+"^{commit}")
+	revCmd := exec.CommandContext(ctx, gitBin, hardenedGitArgs(repoDir, "rev-parse", "--verify", baseRef+"^{commit}")...)
 	revCmd.Env = cleanPatchEnv()
 	revOut, err := revCmd.CombinedOutput()
 	if err != nil {
@@ -178,7 +178,7 @@ func ApplyPatchToNewBranch(ctx context.Context, req ApplyBranchRequest) (*ApplyB
 	wtDir := filepath.Join(tmpBase, "wt")
 
 	// Create isolated worktree on the brand-new branch starting at baseSHA.
-	addWT := exec.CommandContext(ctx, gitBin, "-C", repoDir, "worktree", "add", "--quiet", "-b", branchName, wtDir, baseSHA)
+	addWT := exec.CommandContext(ctx, gitBin, hardenedGitArgs(repoDir, "worktree", "add", "--quiet", "-b", branchName, wtDir, baseSHA)...)
 	addWT.Env = cleanPatchEnv()
 	if out, err := addWT.CombinedOutput(); err != nil {
 		_ = os.RemoveAll(tmpBase)
@@ -187,12 +187,12 @@ func ApplyPatchToNewBranch(ctx context.Context, req ApplyBranchRequest) (*ApplyB
 
 	committed := false
 	defer func() {
-		rmWT := exec.Command(gitBin, "-C", repoDir, "worktree", "remove", "--force", wtDir)
+		rmWT := exec.Command(gitBin, hardenedGitArgs(repoDir, "worktree", "remove", "--force", wtDir)...)
 		rmWT.Env = cleanPatchEnv()
 		_ = rmWT.Run()
 		_ = os.RemoveAll(tmpBase)
 		if !committed {
-			delBr := exec.Command(gitBin, "-C", repoDir, "branch", "-D", branchName)
+			delBr := exec.Command(gitBin, hardenedGitArgs(repoDir, "branch", "-D", branchName)...)
 			delBr.Env = cleanPatchEnv()
 			_ = delBr.Run()
 		}
@@ -220,14 +220,14 @@ func ApplyPatchToNewBranch(ctx context.Context, req ApplyBranchRequest) (*ApplyB
 	}
 
 	// Stage all patch changes inside the isolated worktree.
-	stageCmd := exec.CommandContext(ctx, gitBin, "-C", wtDir, "add", "-A")
+	stageCmd := exec.CommandContext(ctx, gitBin, hardenedGitArgs(wtDir, "add", "-A")...)
 	stageCmd.Env = cleanPatchEnv()
 	if out, err := stageCmd.CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("git add failed: %s", strings.TrimSpace(string(out)))
 	}
 
 	// Confirm something actually changed before committing.
-	diffChk := exec.CommandContext(ctx, gitBin, "-C", wtDir, "diff", "--cached", "--quiet")
+	diffChk := exec.CommandContext(ctx, gitBin, hardenedGitArgs(wtDir, "diff", "--cached", "--quiet")...)
 	diffChk.Env = cleanPatchEnv()
 	if err := diffChk.Run(); err == nil {
 		return nil, errors.New("patch produced no file changes to commit")
@@ -251,18 +251,19 @@ func ApplyPatchToNewBranch(ctx context.Context, req ApplyBranchRequest) (*ApplyB
 	}
 
 	commitCmd := exec.CommandContext(
-		ctx, gitBin, "-C", wtDir,
-		"-c", "user.name="+authorName,
-		"-c", "user.email="+authorEmail,
-		"-c", "commit.gpgsign=false",
-		"commit", "-m", commitMsg,
+		ctx, gitBin, hardenedGitArgs(wtDir,
+			"-c", "user.name="+authorName,
+			"-c", "user.email="+authorEmail,
+			"-c", "commit.gpgsign=false",
+			"commit", "--no-verify", "-m", commitMsg,
+		)...,
 	)
 	commitCmd.Env = cleanPatchEnv()
 	if out, err := commitCmd.CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("git commit failed: %s", strings.TrimSpace(string(out)))
 	}
 
-	shaCmd := exec.CommandContext(ctx, gitBin, "-C", wtDir, "rev-parse", "HEAD")
+	shaCmd := exec.CommandContext(ctx, gitBin, hardenedGitArgs(wtDir, "rev-parse", "HEAD")...)
 	shaCmd.Env = cleanPatchEnv()
 	shaOut, err := shaCmd.CombinedOutput()
 	if err != nil {
