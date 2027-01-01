@@ -8,10 +8,12 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/analysis/binforensics"
+	"github.com/Autumn-27/artex/analysis/cache"
 	"github.com/Autumn-27/artex/analysis/intelqa"
 	"github.com/Autumn-27/artex/analysis/patch"
 	"github.com/Autumn-27/artex/analysis/proof"
 	"github.com/Autumn-27/artex/analysis/sast"
+	"github.com/Autumn-27/artex/analysis/witness"
 	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -45,6 +47,10 @@ func (s *Server) analysisTools() []actool.CoreTool {
 		s.toolIntelSaveTimeline(),
 		// Tamper-Evident Audit Execution Proof tool
 		s.toolProofGenerateReport(),
+		// Incremental Cache, 3-Trial Benchmarks & Defensive Witness Verification tools
+		s.toolCachePlanDelta(),
+		s.toolBenchmarkAggregateTrials(),
+		s.toolWitnessVerifyFinding(),
 	}
 }
 
@@ -69,6 +75,9 @@ func analysisToolBindings() map[string][]string {
 		"intel_extract_to_quarantine": {"intel_analyst"},
 		"intel_save_timeline":         {"intel_analyst"},
 		"proof_generate_report":       {"auto", "sast_auditor", "patch_engineer"},
+		"cache_plan_delta":            {"auto", "sast_auditor", "patch_engineer"},
+		"benchmark_aggregate_trials":  {"auto", "sast_auditor"},
+		"witness_verify_finding":      {"sast_auditor", "patch_engineer"},
 	}
 }
 
@@ -746,3 +755,120 @@ func (s *Server) toolProofGenerateReport() actool.CoreTool {
 			})
 		})
 }
+
+func (s *Server) toolCachePlanDelta() actool.CoreTool {
+	return wrTool("cache_plan_delta",
+		"Plan an incremental content-hash delta audit (0 LLM calls on unchanged files) or an isolated 1..3 trial benchmark pass for any local repository without polluting the production incremental cache.",
+		objSchema(map[string]any{
+			"repo_dir":         strParam("Local repository directory path to hash and plan"),
+			"mode":             strParam("Cache mode: incremental (default) or benchmark"),
+			"trial_index":      map[string]any{"type": "integer", "description": "0 for incremental mode; 1..3 for benchmark mode"},
+			"model":            strParam("Target model identifier (e.g. deepseek-flash, gemini-helium)"),
+			"reasoning_effort": strParam("Optional reasoning effort (low, medium, high)"),
+		}, "repo_dir", "model"),
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			if s.m == nil || s.m.pg == nil {
+				return actool.Errorf("database not initialized"), nil
+			}
+			var a cache.DeltaPlanRequest
+			if err := json.Unmarshal(in, &a); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			a.RepoDir = s.resolveAnalysisPath(a.RepoDir)
+			plan, err := cache.PlanDeltaAudit(ctx, a, func(_ context.Context, keys []string) (map[string]cache.CachedFileRecord, error) {
+				return s.m.pg.LookupAuditFileCache(keys)
+			})
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			return jsonResult(plan)
+		})
+}
+
+func (s *Server) toolBenchmarkAggregateTrials() actool.CoreTool {
+	return wrTool("benchmark_aggregate_trials",
+		"List recorded benchmark trials (1..3 runs) and compute mean, standard deviation, min, and max metrics per (project, model) for public reporting.",
+		objSchema(map[string]any{
+			"project_name": strParam("Optional project name filter"),
+			"model":        strParam("Optional model identifier filter"),
+		}),
+		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+			if s.m == nil || s.m.pg == nil {
+				return actool.Errorf("database not initialized"), nil
+			}
+			var a struct {
+				ProjectName string `json:"project_name"`
+				Model       string `json:"model"`
+			}
+			_ = json.Unmarshal(in, &a)
+			recs, err := s.m.pg.ListBenchmarkTrials(a.ProjectName, a.Model, 100)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			type gk struct{ proj, sha, model, effort string }
+			grouped := map[gk][]cache.BenchmarkTrialMetrics{}
+			var order []gk
+			for _, rec := range recs {
+				k := gk{rec.Metrics.ProjectName, rec.Metrics.RepoCommitSHA, rec.Metrics.Model, rec.Metrics.ReasoningEffort}
+				if _, ok := grouped[k]; !ok {
+					order = append(order, k)
+				}
+				grouped[k] = append(grouped[k], rec.Metrics)
+			}
+			aggs := make([]*cache.BenchmarkAggregate, 0, len(order))
+			for _, k := range order {
+				if agg, aerr := cache.AggregateBenchmarkTrials(grouped[k]); aerr == nil {
+					aggs = append(aggs, agg)
+				}
+			}
+			return jsonResult(map[string]any{"trials": recs, "aggregates": aggs, "max_benchmark_trials": cache.MaxBenchmarkTrials})
+		})
+}
+
+func (s *Server) toolWitnessVerifyFinding() actool.CoreTool {
+	return wrTool("witness_verify_finding",
+		"Safely verify a static security finding in an isolated temporary Git worktree by running a defensive security assertion test (Red -> Green verification) without mutating the base repository or contacting live targets.",
+		objSchema(map[string]any{
+			"repo_dir":         strParam("Local repository directory path"),
+			"finding_ref":      strParam("Finding identifier (e.g. D1-01)"),
+			"finding_title":    strParam("Plain-English finding summary"),
+			"target_file_path": strParam("Optional relative path of the vulnerable source file"),
+			"test_file_path":   strParam("Relative test filename to create inside the temporary worktree (e.g. auth_witness_test.go or auth.test.ts)"),
+			"test_code":        strParam("Self-contained defensive unit test source code asserting the expected security invariant"),
+			"unified_diff":     strParam("Optional candidate fix unified diff for full Red -> Green VERIFIED_FIXED proof"),
+		}, "repo_dir", "test_file_path", "test_code"),
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			var a struct {
+				SASTIssueID    *int64   `json:"sast_issue_id"`
+				RepoDir        string   `json:"repo_dir"`
+				FindingRef     string   `json:"finding_ref"`
+				FindingTitle   string   `json:"finding_title"`
+				TargetFilePath string   `json:"target_file_path"`
+				TestFilePath   string   `json:"test_file_path"`
+				TestCode       string   `json:"test_code"`
+				UnifiedDiff    string   `json:"unified_diff"`
+				TestArgv       []string `json:"test_argv"`
+			}
+			if err := json.Unmarshal(in, &a); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			res, err := witness.RunWitness(ctx, witness.WitnessRequest{
+				RepoDir:        s.resolveAnalysisPath(a.RepoDir),
+				FindingRef:     a.FindingRef,
+				FindingTitle:   a.FindingTitle,
+				TargetFilePath: a.TargetFilePath,
+				TestFilePath:   a.TestFilePath,
+				TestCode:       a.TestCode,
+				UnifiedDiff:    a.UnifiedDiff,
+				TestArgv:       a.TestArgv,
+			})
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			if s.m != nil && s.m.pg != nil {
+				_, _ = s.m.pg.SaveWitnessRun(a.SASTIssueID, res, "agent:witness")
+			}
+			return jsonResult(res)
+		})
+}
+

@@ -2209,3 +2209,29 @@ CREATE TABLE IF NOT EXISTS audit_benchmark_runs (
     UNIQUE (tenant_id, project_name, repo_commit_sha, model, reasoning_effort, trial_index)
 );
 CREATE INDEX IF NOT EXISTS idx_audit_benchmark_runs_project_model ON audit_benchmark_runs(tenant_id, project_name, model, trial_index);
+
+-- U.8 Safe Defensive Witness Test Verification Runs (Red -> Green)
+CREATE TABLE IF NOT EXISTS audit_witness_runs (
+    id               BIGSERIAL PRIMARY KEY,
+    tenant_id        TEXT NOT NULL DEFAULT 'default',
+    sast_issue_id    BIGINT REFERENCES sast_issues(id) ON DELETE SET NULL,
+    finding_ref      TEXT NOT NULL DEFAULT '',
+    finding_title    TEXT NOT NULL DEFAULT '',
+    target_file_path TEXT NOT NULL DEFAULT '',
+    test_file_path   TEXT NOT NULL,
+    ecosystem        TEXT NOT NULL DEFAULT '',
+    git_commit_sha   TEXT NOT NULL DEFAULT '',
+    verdict          TEXT NOT NULL CHECK (verdict IN ('CONFIRMED','DISMISSED_MITIGATED','VERIFIED_FIXED','PATCH_INEFFECTIVE','NEEDS_REVIEW')),
+    verdict_reason   TEXT NOT NULL DEFAULT '',
+    base_passed      BOOLEAN NOT NULL DEFAULT false,
+    patch_applied    BOOLEAN NOT NULL DEFAULT false,
+    patched_passed   BOOLEAN NOT NULL DEFAULT false,
+    duration_ms      BIGINT NOT NULL DEFAULT 0,
+    witness_sha256   TEXT NOT NULL,
+    result           JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_by       TEXT NOT NULL DEFAULT '',
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_audit_witness_runs_tenant_time ON audit_witness_runs(tenant_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_witness_runs_verdict ON audit_witness_runs(tenant_id, verdict);
+

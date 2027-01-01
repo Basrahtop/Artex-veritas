@@ -15,6 +15,7 @@ import (
 	"github.com/Autumn-27/artex/analysis/patch"
 	"github.com/Autumn-27/artex/analysis/proof"
 	"github.com/Autumn-27/artex/analysis/sast"
+	"github.com/Autumn-27/artex/analysis/witness"
 )
 
 var (
@@ -1558,4 +1559,82 @@ LIMIT $%d`, strings.Join(conds, " AND "), len(args))
 	}
 	return out, rows.Err()
 }
+
+// ---- U.8 Defensive Witness Verification Persistence ----
+
+type WitnessRunRecord struct {
+	ID          int64                 `json:"id"`
+	SASTIssueID *int64                `json:"sast_issue_id,omitempty"`
+	Result      witness.WitnessResult `json:"result"`
+	CreatedBy   string                `json:"created_by"`
+	CreatedAt   time.Time             `json:"created_at"`
+}
+
+func (d *DB) SaveWitnessRun(sastIssueID *int64, res *witness.WitnessResult, actor string) (*WitnessRunRecord, error) {
+	if res == nil || strings.TrimSpace(res.WitnessSHA256) == "" {
+		return nil, errors.New("witness result with digest is required")
+	}
+	raw, err := json.Marshal(res)
+	if err != nil {
+		return nil, err
+	}
+	var id int64
+	var createdAt time.Time
+	err = d.QueryRow(`
+INSERT INTO audit_witness_runs(
+  tenant_id, sast_issue_id, finding_ref, finding_title, target_file_path,
+  test_file_path, ecosystem, git_commit_sha, verdict, verdict_reason,
+  base_passed, patch_applied, patched_passed, duration_ms, witness_sha256,
+  result, created_by
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+RETURNING id, created_at`,
+		DefaultTenant, sastIssueID, res.FindingRef, res.FindingTitle, res.TargetFilePath,
+		res.TestFilePath, res.Ecosystem, res.GitCommitSHA, string(res.Verdict), res.VerdictReason,
+		res.BasePassed, res.PatchApplied, res.PatchedPassed, res.DurationMs, res.WitnessSHA256,
+		raw, actor,
+	).Scan(&id, &createdAt)
+	if err != nil {
+		return nil, err
+	}
+	return &WitnessRunRecord{
+		ID:          id,
+		SASTIssueID: sastIssueID,
+		Result:      *res,
+		CreatedBy:   actor,
+		CreatedAt:   createdAt,
+	}, nil
+}
+
+func (d *DB) ListWitnessRuns(limit int) ([]WitnessRunRecord, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := d.Query(`
+SELECT id, sast_issue_id, result, created_by, created_at
+FROM audit_witness_runs
+WHERE tenant_id = $1
+ORDER BY id DESC
+LIMIT $2`, DefaultTenant, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []WitnessRunRecord{}
+	for rows.Next() {
+		var r WitnessRunRecord
+		var issueID sql.NullInt64
+		var raw []byte
+		if err := rows.Scan(&r.ID, &issueID, &raw, &r.CreatedBy, &r.CreatedAt); err != nil {
+			return nil, err
+		}
+		if issueID.Valid {
+			v := issueID.Int64
+			r.SASTIssueID = &v
+		}
+		_ = json.Unmarshal(raw, &r.Result)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
 

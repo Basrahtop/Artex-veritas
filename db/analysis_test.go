@@ -29,6 +29,7 @@ func TestAnalysisSchemaDDLContainsAllTables(t *testing.T) {
 		"CREATE TABLE IF NOT EXISTS audit_execution_proofs",
 		"CREATE TABLE IF NOT EXISTS audit_file_cache",
 		"CREATE TABLE IF NOT EXISTS audit_benchmark_runs",
+		"CREATE TABLE IF NOT EXISTS audit_witness_runs",
 		"ALTER TABLE patch_candidates ADD COLUMN IF NOT EXISTS applied_branch",
 		"ALTER TABLE findings ADD COLUMN IF NOT EXISTS advisory_id",
 	}

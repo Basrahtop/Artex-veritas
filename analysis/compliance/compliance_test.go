@@ -110,3 +110,28 @@ func TestGenerateCycloneDXMonorepoWorkspaces(t *testing.T) {
 		t.Fatalf("expected 4 monorepo components (excluding node_modules), got %d: %+v", sum.ComponentCount, bom.Components)
 	}
 }
+
+func TestEvaluatePostureExcludesWitnessDismissedAndFixed(t *testing.T) {
+	blocked := EvaluatePosture(PostureInput{
+		ProjectName: "demo-app",
+		Issues: []IssueInput{
+			{CWE: "CWE-352", Severity: "high", TriageStatus: "open"},
+			{CWE: "CWE-89", Severity: "critical", TriageStatus: "open"},
+		},
+	})
+	if blocked.Gate.Verdict != "block" || blocked.ActiveIssues != 2 {
+		t.Fatalf("expected blocked gate before witness verification, got %+v", blocked.Gate)
+	}
+
+	unblocked := EvaluatePosture(PostureInput{
+		ProjectName: "demo-app",
+		Issues: []IssueInput{
+			{CWE: "CWE-352", Severity: "high", TriageStatus: "open", WitnessVerdict: "VERIFIED_FIXED"},
+			{CWE: "CWE-89", Severity: "critical", TriageStatus: "open", WitnessVerdict: "DISMISSED_MITIGATED"},
+		},
+	})
+	if unblocked.Gate.Verdict != "pass" || unblocked.ActiveIssues != 0 {
+		t.Fatalf("expected pass gate after witness verification, got gate=%+v active=%d", unblocked.Gate, unblocked.ActiveIssues)
+	}
+}
+

@@ -34,6 +34,15 @@ func TestAnalysisRBACMatrix(t *testing.T) {
 		{http.MethodGet, "/api/v1/security/analysis/proofs", "viewer", true},
 		{http.MethodPost, "/api/v1/security/analysis/proofs/generate", "operator", false},
 		{http.MethodPost, "/api/v1/security/analysis/proofs/generate", "security_operator", true},
+		{http.MethodGet, "/api/v1/security/analysis/cache/stats", "viewer", true},
+		{http.MethodPost, "/api/v1/security/analysis/cache/plan", "operator", false},
+		{http.MethodPost, "/api/v1/security/analysis/cache/plan", "security_operator", true},
+		{http.MethodGet, "/api/v1/security/analysis/benchmarks", "viewer", true},
+		{http.MethodPost, "/api/v1/security/analysis/benchmarks", "operator", false},
+		{http.MethodPost, "/api/v1/security/analysis/benchmarks", "security_operator", true},
+		{http.MethodGet, "/api/v1/security/analysis/witness", "viewer", true},
+		{http.MethodPost, "/api/v1/security/analysis/witness/run", "operator", false},
+		{http.MethodPost, "/api/v1/security/analysis/witness/run", "security_operator", true},
 		{http.MethodPost, "/api/v1/security/analysis/compliance/sboms/generate", "operator", false},
 		{http.MethodPost, "/api/v1/security/analysis/compliance/sboms/generate", "security_operator", true},
 		// Approve/Reject routes require approver / security_admin / admin (NOT security_operator)
@@ -105,8 +114,8 @@ func TestAnalysisAnalyzerProbeAndSliceEndpoint(t *testing.T) {
 func TestAnalysisHostToolsRegistered(t *testing.T) {
 	srv := &Server{}
 	tools := srv.analysisTools()
-	if len(tools) != 19 {
-		t.Fatalf("expected 19 analysis host tools, got %d", len(tools))
+	if len(tools) != 22 {
+		t.Fatalf("expected 22 analysis host tools, got %d", len(tools))
 	}
 	binds := analysisToolBindings()
 	for _, tool := range tools {
