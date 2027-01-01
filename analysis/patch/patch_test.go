@@ -50,12 +50,28 @@ func TestValidateTestCommandAllowlist(t *testing.T) {
 	if err := ValidateTestCommand([]string{"python3", "-m", "pytest", "-q"}); err != nil {
 		t.Fatalf("python3 -m pytest should be allowed: %v", err)
 	}
+	for _, good := range [][]string{
+		{"pnpm", "--filter", "@accordiax/api", "test"},
+		{"pnpm", "-C", "apps/admin", "run", "test"},
+		{"npm", "--workspace", "web", "test"},
+		{"npm", "--prefix", "web", "run", "build:static"},
+		{"yarn", "workspace", "api", "test"},
+	} {
+		if err := ValidateTestCommand(good); err != nil {
+			t.Fatalf("expected allow for %v, got: %v", good, err)
+		}
+	}
 	for _, bad := range [][]string{
 		{"sh", "-c", "id"},
 		{"bash", "-c", "echo hi"},
 		{"python3", "-c", "import os"},
 		{"go", "run", "evil.go"},
 		{"go", "test", "./...;id"},
+		{"pnpm", "dlx", "evil-pkg"},
+		{"pnpm", "--filter", "@org/app", "exec", "sh"},
+		{"pnpm", "-C", "../escape", "test"},
+		{"npm", "--prefix", "/etc", "test"},
+		{"npm", "install", "evil"},
 	} {
 		if err := ValidateTestCommand(bad); err == nil {
 			t.Fatalf("expected rejection for %v", bad)
@@ -149,5 +165,37 @@ func TestVerifyPatchIsolatedGitWorktree(t *testing.T) {
 	}
 	if !strings.Contains(badRes.TestOutput, "FAIL") {
 		t.Fatalf("expected FAIL in test output, got: %s", badRes.TestOutput)
+	}
+}
+
+func TestLinkWorktreeDependencies(t *testing.T) {
+	repo := t.TempDir()
+	wt := t.TempDir()
+	for _, dir := range []string{
+		filepath.Join(repo, "node_modules"),
+		filepath.Join(repo, "packages", "domain", "node_modules"),
+		filepath.Join(repo, "packages", "domain", "dist"),
+		filepath.Join(repo, "apps", "api", "node_modules"),
+		filepath.Join(wt, "packages", "domain"),
+		filepath.Join(wt, "apps", "api"),
+	} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	linkWorktreeDependencies(repo, wt)
+	for _, rel := range []string{
+		"node_modules",
+		filepath.Join("packages", "domain", "node_modules"),
+		filepath.Join("packages", "domain", "dist"),
+		filepath.Join("apps", "api", "node_modules"),
+	} {
+		fi, err := os.Lstat(filepath.Join(wt, rel))
+		if err != nil {
+			t.Fatalf("expected symlink at %s: %v", rel, err)
+		}
+		if fi.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("%s is not a symlink", rel)
+		}
 	}
 }

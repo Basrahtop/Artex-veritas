@@ -24,10 +24,10 @@ import (
 )
 
 const (
-	MaxDiffBytes      = 2 << 20 // 2 MiB
-	MaxChangedFiles   = 25
-	MaxHunks          = 200
-	MaxOutputBytes    = 64 << 10 // 64 KiB
+	MaxDiffBytes       = 2 << 20 // 2 MiB
+	MaxChangedFiles    = 25
+	MaxHunks           = 200
+	MaxOutputBytes     = 64 << 10 // 64 KiB
 	DefaultTestTimeout = 4 * time.Minute
 )
 
@@ -208,8 +208,10 @@ func ValidateTestCommand(argv []string) error {
 	if bin == "go" && (len(argv) < 2 || (argv[1] != "test" && argv[1] != "vet" && argv[1] != "build")) {
 		return errors.New("go runner only permits `go test`, `go vet`, or `go build`")
 	}
-	if (bin == "npm" || bin == "pnpm" || bin == "yarn") && (len(argv) < 2 || (argv[1] != "test" && argv[1] != "run")) {
-		return fmt.Errorf("%s runner only permits `test` or `run`", bin)
+	if bin == "npm" || bin == "pnpm" || bin == "yarn" {
+		if err := validateJSPkgManagerCommand(bin, argv); err != nil {
+			return err
+		}
 	}
 	for _, arg := range argv {
 		if strings.ContainsAny(arg, "\x00\n\r;&|`$") {
@@ -217,6 +219,50 @@ func ValidateTestCommand(argv []string) error {
 		}
 	}
 	return nil
+}
+
+// validateJSPkgManagerCommand permits standard and monorepo-scoped test/run
+// invocations (such as `pnpm --filter @org/pkg test` or `npm --workspace pkg test`)
+// while still blocking arbitrary install/exec/dlx subcommands and path traversal.
+func validateJSPkgManagerCommand(bin string, argv []string) error {
+	if len(argv) < 2 {
+		return fmt.Errorf("%s runner requires a `test` or `run` subcommand", bin)
+	}
+	idx := 1
+	for idx < len(argv) {
+		tok := argv[idx]
+		switch {
+		case bin == "pnpm" && (tok == "--filter" || tok == "-F" || tok == "--dir" || tok == "-C"):
+			if idx+1 >= len(argv) || strings.TrimSpace(argv[idx+1]) == "" {
+				return fmt.Errorf("pnpm flag %s requires a value", tok)
+			}
+			val := argv[idx+1]
+			if (tok == "--dir" || tok == "-C") && (strings.HasPrefix(val, "/") || strings.Contains(val, "..")) {
+				return fmt.Errorf("disallowed path in pnpm %s: %q", tok, val)
+			}
+			idx += 2
+		case bin == "npm" && (tok == "--workspace" || tok == "-w" || tok == "--prefix"):
+			if idx+1 >= len(argv) || strings.TrimSpace(argv[idx+1]) == "" {
+				return fmt.Errorf("npm flag %s requires a value", tok)
+			}
+			val := argv[idx+1]
+			if tok == "--prefix" && (strings.HasPrefix(val, "/") || strings.Contains(val, "..")) {
+				return fmt.Errorf("disallowed path in npm %s: %q", tok, val)
+			}
+			idx += 2
+		case bin == "yarn" && tok == "workspace":
+			if idx+1 >= len(argv) || strings.TrimSpace(argv[idx+1]) == "" {
+				return errors.New("yarn workspace requires a workspace name")
+			}
+			idx += 2
+		default:
+			if tok == "test" || tok == "run" {
+				return nil
+			}
+			return fmt.Errorf("%s runner only permits `test` or `run` (got %q)", bin, tok)
+		}
+	}
+	return fmt.Errorf("%s runner requires a `test` or `run` subcommand", bin)
 }
 
 // DetectTestCommand infers a safe default regression-test command from project
@@ -233,6 +279,10 @@ func DetectTestCommand(repoDir string) []string {
 		return []string{"cargo", "test"}
 	case exists("pyproject.toml") || exists("pytest.ini") || exists("setup.py"):
 		return []string{"pytest", "-q"}
+	case exists("package.json") && exists("pnpm-lock.yaml"):
+		return []string{"pnpm", "test"}
+	case exists("package.json") && exists("yarn.lock"):
+		return []string{"yarn", "test"}
 	case exists("package.json"):
 		return []string{"npm", "test"}
 	case exists("pom.xml"):
@@ -401,6 +451,7 @@ func prepareIsolatedWorkspace(ctx context.Context, repoDir string) (workDir, mod
 		cmd := exec.CommandContext(ctx, "git", "-C", repoDir, "worktree", "add", "--detach", "--quiet", wtDir, "HEAD")
 		cmd.Env = cleanPatchEnv()
 		if out, werr := cmd.CombinedOutput(); werr == nil {
+			linkWorktreeDependencies(repoDir, wtDir)
 			cleanupFn := func() {
 				rm := exec.Command("git", "-C", repoDir, "worktree", "remove", "--force", wtDir)
 				rm.Env = cleanPatchEnv()
@@ -419,6 +470,46 @@ func prepareIsolatedWorkspace(ctx context.Context, repoDir string) (workDir, mod
 		return "", "", nil, fmt.Errorf("copy workspace: %w", err)
 	}
 	return copyDir, "temp-copy", func() { _ = os.RemoveAll(tmpBase) }, nil
+}
+
+// linkWorktreeDependencies symlinks already-installed, gitignored JS/TS
+// dependencies (`node_modules` and prebuilt workspace `dist` directories) from
+// repoDir into a detached temporary git worktree so pnpm/npm/yarn monorepo
+// tests can run immediately without reinstalling or mutating repoDir.
+func linkWorktreeDependencies(repoDir, wtDir string) {
+	linkIfMissing := func(rel string) {
+		src := filepath.Join(repoDir, rel)
+		dst := filepath.Join(wtDir, rel)
+		info, err := os.Stat(src)
+		if err != nil || !info.IsDir() {
+			return
+		}
+		if _, err := os.Lstat(dst); err == nil {
+			return
+		}
+		if _, err := os.Stat(filepath.Dir(dst)); err != nil {
+			return
+		}
+		_ = os.Symlink(src, dst)
+	}
+
+	linkIfMissing("node_modules")
+	for _, group := range []string{"apps", "packages", "services", "libs", "tests"} {
+		entries, err := os.ReadDir(filepath.Join(repoDir, group))
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			base := filepath.Join(group, e.Name())
+			linkIfMissing(filepath.Join(base, "node_modules"))
+			if group == "packages" || group == "libs" {
+				linkIfMissing(filepath.Join(base, "dist"))
+			}
+		}
+	}
 }
 
 func copyWorkspaceTree(srcRoot, dstRoot string) error {

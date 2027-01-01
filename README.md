@@ -1,15 +1,15 @@
 <div align="center">
 
-# 🛡️ ARTEX Ultra
+# 🛡️ Artex-veritas
 
-### Autonomous pentesting · Self-defending runtime · Passive WAF visibility · Fully auditable
+### Enterprise Defensive AppSec · Audit Execution Proofs · Isolated Patch Verification · Multi-Model Benchmarking
 
-**A self-defending security agent platform** (Go backend + Next.js frontend): LLM multi-agent penetration testing, wrapped in a policy gate that explains and audits every tool call.
+> **Built on [ARTEX Ultra](https://github.com/markmini1234/ARTEX-Ultra)** (`Autumn-27/artex`, licensed under **[GNU AGPL-3.0](LICENSE)**). Preserves 100% of ARTEX Ultra's self-defending runtime, policy gate, passive WAF visibility, and hash-chained audit trail, extended with SAST/CWE slicing, read-only binary hardening, isolated branch-export patch verification, CycloneDX 1.5 SBOMs, OWASP ASVS compliance, and tamper-evident Audit Execution Proofs.
 
 <br>
 
-[![Follow on X](https://img.shields.io/badge/Follow-@dahaozi130-000000?style=for-the-badge&logo=x&logoColor=white)](https://x.com/dahaozi130)
-[![GitHub](https://img.shields.io/github/stars/markmini1234/ARTEX-Ultra?style=for-the-badge&logo=github&color=181717)](https://github.com/markmini1234/ARTEX-Ultra)
+[![Artex-veritas](https://img.shields.io/badge/Repo-Basrahtop%2FArtex--veritas-181717?style=for-the-badge&logo=github)](https://github.com/Basrahtop/Artex-veritas)
+[![Upstream ARTEX Ultra](https://img.shields.io/github/stars/markmini1234/ARTEX-Ultra?style=for-the-badge&logo=github&label=Upstream%20ARTEX%20Ultra&color=181717)](https://github.com/markmini1234/ARTEX-Ultra)
 [![license: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue?style=for-the-badge)](LICENSE)
 
 <br>

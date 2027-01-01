@@ -95,6 +95,7 @@ import type {
   SecurityUser,
   BinArtifact,
   CompliancePostureReport,
+  ExecutionProofRecord,
   IntelChunk,
   IntelCitationAudit,
   IntelDocument,
@@ -1649,4 +1650,12 @@ export const api = {
     post<SBOMRecord>("/v1/security/analysis/compliance/sboms/generate", body),
   analysisImportSBOM: (sbom: string) =>
     post<SBOMRecord>("/v1/security/analysis/compliance/sboms/import", { sbom }),
+  analysisExecutionProofs: (limit = 20) =>
+    get<{ proofs: ExecutionProofRecord[] }>(`/v1/security/analysis/proofs?limit=${limit}`).then((r) => arr(r.proofs)),
+  analysisGenerateExecutionProof: (body: { project_name?: string; repo_dir?: string; source_files_audited?: number }) =>
+    post<{ record: ExecutionProofRecord; markdown: string; digest_verified: boolean }>(
+      "/v1/security/analysis/proofs/generate",
+      body,
+    ),
+  analysisExecutionProofMarkdownUrl: (id: number) => `/api/v1/security/analysis/proofs/${id}?format=markdown`,
 };

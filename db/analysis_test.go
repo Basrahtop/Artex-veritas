@@ -26,6 +26,7 @@ func TestAnalysisSchemaDDLContainsAllTables(t *testing.T) {
 		"CREATE INDEX IF NOT EXISTS idx_intel_chunks_fts ON intel_chunks USING GIN (fts)",
 		"CREATE TABLE IF NOT EXISTS intel_timelines",
 		"CREATE TABLE IF NOT EXISTS compliance_sboms",
+		"CREATE TABLE IF NOT EXISTS audit_execution_proofs",
 		"ALTER TABLE patch_candidates ADD COLUMN IF NOT EXISTS applied_branch",
 		"ALTER TABLE findings ADD COLUMN IF NOT EXISTS advisory_id",
 	}

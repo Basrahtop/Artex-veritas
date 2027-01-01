@@ -10,6 +10,7 @@ import (
 	"github.com/Autumn-27/artex/analysis/binforensics"
 	"github.com/Autumn-27/artex/analysis/intelqa"
 	"github.com/Autumn-27/artex/analysis/patch"
+	"github.com/Autumn-27/artex/analysis/proof"
 	"github.com/Autumn-27/artex/analysis/sast"
 	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
@@ -42,6 +43,8 @@ func (s *Server) analysisTools() []actool.CoreTool {
 		s.toolIntelReadChunk(),
 		s.toolIntelExtractToQuarantine(),
 		s.toolIntelSaveTimeline(),
+		// Tamper-Evident Audit Execution Proof tool
+		s.toolProofGenerateReport(),
 	}
 }
 
@@ -65,6 +68,7 @@ func analysisToolBindings() map[string][]string {
 		"intel_read_chunk":            {"intel_analyst"},
 		"intel_extract_to_quarantine": {"intel_analyst"},
 		"intel_save_timeline":         {"intel_analyst"},
+		"proof_generate_report":       {"auto", "sast_auditor", "patch_engineer"},
 	}
 }
 
@@ -707,4 +711,38 @@ func importDocumentIOCsToHub(pg *db.DB, docID, sourceID int64, confidence float6
 	}
 	n, err := pg.ImportIndicators(sourceID, batch, actor)
 	return n, skipped, err
+}
+
+func (s *Server) toolProofGenerateReport() actool.CoreTool {
+	return wrTool("proof_generate_report",
+		"Build and persist a tamper-evident Audit Execution Proof and Capability Coverage certificate (SHA-256 signed) showing which framework modules executed, were skipped, or were not applicable, plus on-disk finding grounding and audit-chain verification.",
+		objSchema(map[string]any{
+			"project_name":         strParam("Human-readable project name for the execution proof certificate"),
+			"repo_dir":             strParam("Optional repository path to verify Git commit SHA, clean working tree, binary count, and finding grounding"),
+			"source_files_audited": map[string]any{"type": "integer", "description": "Optional count of production source files covered in this audit"},
+		}),
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			if s.m == nil || s.m.pg == nil {
+				return actool.Errorf("database not initialized"), nil
+			}
+			var a struct {
+				ProjectName        string                 `json:"project_name"`
+				RepoDir            string                 `json:"repo_dir"`
+				SourceFilesAudited int                    `json:"source_files_audited"`
+				Models             []proof.ModelTelemetry `json:"models"`
+			}
+			_ = json.Unmarshal(in, &a)
+			rep, err := s.buildExecutionProofFromDB(ctx, s.m.pg, a.ProjectName, a.RepoDir, a.SourceFilesAudited, a.Models)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			rec, err := s.m.pg.SaveExecutionProof(rep, "agent:proof")
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			return jsonResult(map[string]any{
+				"record":          rec,
+				"digest_verified": proof.VerifyProofDigest(rep),
+			})
+		})
 }

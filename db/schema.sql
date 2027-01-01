@@ -2136,3 +2136,23 @@ CREATE TABLE IF NOT EXISTS compliance_sboms (
 );
 CREATE INDEX IF NOT EXISTS idx_compliance_sboms_tenant_time ON compliance_sboms(tenant_id, id DESC);
 
+-- U.6 Tamper-Evident Audit Execution Proofs & Capability Coverage
+CREATE TABLE IF NOT EXISTS audit_execution_proofs (
+    id                      BIGSERIAL PRIMARY KEY,
+    tenant_id               TEXT NOT NULL DEFAULT 'default',
+    project_name            TEXT NOT NULL,
+    repo_dir                TEXT NOT NULL DEFAULT '',
+    git_commit_sha          TEXT NOT NULL DEFAULT '',
+    executed_count          INTEGER NOT NULL DEFAULT 0,
+    applicable_count        INTEGER NOT NULL DEFAULT 0,
+    capability_coverage_pct DOUBLE PRECISION NOT NULL DEFAULT 0,
+    grounding_pct           DOUBLE PRECISION NOT NULL DEFAULT 0,
+    audit_chain_verified    BOOLEAN NOT NULL DEFAULT false,
+    proof_sha256            TEXT NOT NULL,
+    report                  JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_by              TEXT NOT NULL DEFAULT '',
+    created_at              TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_audit_execution_proofs_tenant_time ON audit_execution_proofs(tenant_id, id DESC);
+
+

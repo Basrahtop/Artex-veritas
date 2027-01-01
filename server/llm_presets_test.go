@@ -48,7 +48,7 @@ func TestLLMPresetsCatalog(t *testing.T) {
 			}
 		case "gemini-4-neon-official":
 			hasGeminiNeon = true
-			if p.Model != "gemini-4-neon" || p.ReasoningEffort == "minimal" {
+			if p.Model != "gemini-4-neon" || p.ReasoningEffort != "medium" || p.MaxTokens != 65536 {
 				t.Fatalf("unexpected gemini neon preset: %+v", p)
 			}
 			if p.InputCostPer1MUSD <= 0 || p.OutputCostPer1MUSD <= 0 {
