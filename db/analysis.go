@@ -12,6 +12,7 @@ import (
 	"github.com/Autumn-27/artex/analysis/compliance"
 	"github.com/Autumn-27/artex/analysis/intelqa"
 	"github.com/Autumn-27/artex/analysis/patch"
+	"github.com/Autumn-27/artex/analysis/proof"
 	"github.com/Autumn-27/artex/analysis/sast"
 )
 
@@ -1192,4 +1193,118 @@ func nonNilStrings(in []string) []string {
 		return []string{}
 	}
 	return in
+}
+
+// ---- U.6 Audit Execution Proofs ----
+
+type ExecutionProofRecord struct {
+	ID                    int64                      `json:"id"`
+	ProjectName           string                     `json:"project_name"`
+	RepoDir               string                     `json:"repo_dir,omitempty"`
+	GitCommitSHA          string                     `json:"git_commit_sha,omitempty"`
+	ExecutedCount         int                        `json:"executed_count"`
+	ApplicableCount       int                        `json:"applicable_count"`
+	CapabilityCoveragePct float64                    `json:"capability_coverage_pct"`
+	GroundingPct          float64                    `json:"grounding_pct"`
+	AuditChainVerified    bool                       `json:"audit_chain_verified"`
+	ProofSHA256           string                     `json:"proof_sha256"`
+	Report                proof.ExecutionProofReport `json:"report"`
+	CreatedBy             string                     `json:"created_by"`
+	CreatedAt             time.Time                  `json:"created_at"`
+}
+
+func (d *DB) SaveExecutionProof(rep *proof.ExecutionProofReport, actor string) (*ExecutionProofRecord, error) {
+	if rep == nil {
+		return nil, errors.New("execution proof report is nil")
+	}
+	raw, err := json.Marshal(rep)
+	if err != nil {
+		return nil, err
+	}
+	var id int64
+	var createdAt time.Time
+	err = d.QueryRow(`
+INSERT INTO audit_execution_proofs(
+  tenant_id, project_name, repo_dir, git_commit_sha, executed_count, applicable_count,
+  capability_coverage_pct, grounding_pct, audit_chain_verified, proof_sha256, report, created_by
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+RETURNING id, created_at`,
+		DefaultTenant, rep.ProjectName, rep.RepoScope.RepoDir, rep.RepoScope.GitCommitSHA,
+		rep.ExecutedCount, rep.ApplicableCount, rep.CapabilityCoveragePc, rep.Grounding.GroundingPct,
+		rep.AuditChainVerified, rep.ProofSHA256, raw, actor,
+	).Scan(&id, &createdAt)
+	if err != nil {
+		return nil, err
+	}
+	return &ExecutionProofRecord{
+		ID: id, ProjectName: rep.ProjectName, RepoDir: rep.RepoScope.RepoDir,
+		GitCommitSHA: rep.RepoScope.GitCommitSHA, ExecutedCount: rep.ExecutedCount,
+		ApplicableCount: rep.ApplicableCount, CapabilityCoveragePct: rep.CapabilityCoveragePc,
+		GroundingPct: rep.Grounding.GroundingPct, AuditChainVerified: rep.AuditChainVerified,
+		ProofSHA256: rep.ProofSHA256, Report: *rep, CreatedBy: actor, CreatedAt: createdAt,
+	}, nil
+}
+
+func (d *DB) GetExecutionProof(id int64) (*ExecutionProofRecord, error) {
+	var r ExecutionProofRecord
+	var raw []byte
+	err := d.QueryRow(`
+SELECT id, project_name, repo_dir, git_commit_sha, executed_count, applicable_count,
+       capability_coverage_pct, grounding_pct, audit_chain_verified, proof_sha256,
+       report, created_by, created_at
+FROM audit_execution_proofs
+WHERE tenant_id = $1 AND id = $2`, DefaultTenant, id).Scan(
+		&r.ID, &r.ProjectName, &r.RepoDir, &r.GitCommitSHA, &r.ExecutedCount,
+		&r.ApplicableCount, &r.CapabilityCoveragePct, &r.GroundingPct,
+		&r.AuditChainVerified, &r.ProofSHA256, &raw, &r.CreatedBy, &r.CreatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrAnalysisNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	_ = json.Unmarshal(raw, &r.Report)
+	return &r, nil
+}
+
+func (d *DB) ListExecutionProofs(limit int) ([]ExecutionProofRecord, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 30
+	}
+	rows, err := d.Query(`
+SELECT id, project_name, repo_dir, git_commit_sha, executed_count, applicable_count,
+       capability_coverage_pct, grounding_pct, audit_chain_verified, proof_sha256,
+       report, created_by, created_at
+FROM audit_execution_proofs
+WHERE tenant_id = $1
+ORDER BY id DESC
+LIMIT $2`, DefaultTenant, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []ExecutionProofRecord{}
+	for rows.Next() {
+		var r ExecutionProofRecord
+		var raw []byte
+		if err := rows.Scan(
+			&r.ID, &r.ProjectName, &r.RepoDir, &r.GitCommitSHA, &r.ExecutedCount,
+			&r.ApplicableCount, &r.CapabilityCoveragePct, &r.GroundingPct,
+			&r.AuditChainVerified, &r.ProofSHA256, &raw, &r.CreatedBy, &r.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal(raw, &r.Report)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (d *DB) CountPatchRuns() (int, error) {
+	var n int
+	if err := d.QueryRow(`SELECT COUNT(*) FROM patch_runs WHERE tenant_id = $1`, DefaultTenant).Scan(&n); err != nil {
+		return 0, err
+	}
+	return n, nil
 }
