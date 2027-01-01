@@ -44,14 +44,66 @@ type RuntimePolicy struct {
 }
 
 func (d *DB) GetRuntimePolicy() RuntimePolicy {
+	failClosedPolicy := RuntimePolicy{
+		ReadOnlyMode:      true,
+		FailClosed:        true,
+		RiskEngineEnabled: true,
+		EgressMode:        "enforce",
+		EgressAllow:       "",
+		EmergencyStop:     true,
+		SessionEpoch:      1,
+	}
+	if d == nil || d.DB == nil {
+		return failClosedPolicy
+	}
+	readSetting := func(key string) (string, bool, error) {
+		return d.GetSetting(key)
+	}
+	readBool := func(key string, def bool) (bool, error) {
+		v, ok, err := readSetting(key)
+		if err != nil {
+			return false, err
+		}
+		if !ok {
+			return def, nil
+		}
+		return strings.EqualFold(strings.TrimSpace(v), "true") || strings.TrimSpace(v) == "1", nil
+	}
+	readStr := func(key, def string) (string, error) {
+		v, ok, err := readSetting(key)
+		if err != nil {
+			return "", err
+		}
+		if !ok {
+			return def, nil
+		}
+		return v, nil
+	}
+
+	readOnly, err1 := readBool(settingReadOnlyMode, false)
+	failClosed, err2 := readBool(settingFailClosed, true)
+	riskEnabled, err3 := readBool(settingRiskEngineEnabled, true)
+	egressMode, err4 := readStr(settingEgressMode, "off")
+	egressAllow, err5 := readStr(settingEgressAllow, "")
+	emergStop, err6 := readBool(settingEmergencyStop, false)
+	epochStr, epochOK, err7 := readSetting(settingSessionEpoch)
+	if err1 != nil || err2 != nil || err3 != nil || err4 != nil || err5 != nil || err6 != nil || err7 != nil {
+		return failClosedPolicy
+	}
+	var epoch int64 = 1
+	if epochOK {
+		if n, perr := strconv.ParseInt(strings.TrimSpace(epochStr), 10, 64); perr == nil && n > 0 {
+			epoch = n
+		}
+	}
 	p := RuntimePolicy{
-		ReadOnlyMode:      d.GetBool(settingReadOnlyMode, false),
-		FailClosed:        d.GetBool(settingFailClosed, true),
-		RiskEngineEnabled: d.GetBool(settingRiskEngineEnabled, true),
-		EgressMode:        d.GetSettingString(settingEgressMode, "off"),
-		EgressAllow:       d.GetSettingString(settingEgressAllow, ""),
-		EmergencyStop:     d.GetBool(settingEmergencyStop, false),
-		SessionEpoch:      d.GetInt64(settingSessionEpoch, 1),
+		ReadOnlyMode:      readOnly,
+		FailClosed:        failClosed,
+		RiskEngineEnabled: riskEnabled,
+		EgressMode:        egressMode,
+		EgressAllow:       egressAllow,
+		EmergencyStop:     emergStop,
+		SessionEpoch:      epoch,
 	}
 	if p.EgressMode != "enforce" {
 		p.EgressMode = "off"
@@ -107,11 +159,16 @@ func (d *DB) GetInt64(key string, def int64) int64 {
 // SessionEpoch returns the current revocation counter.
 func (d *DB) SessionEpoch() int64 { return d.GetInt64(settingSessionEpoch, 1) }
 
-// BumpSessionEpoch revokes every token issued so far: tokens carry the epoch
-// they were minted under, and identityForToken rejects a stale value.
+// BumpSessionEpoch atomically increments the global revocation counter in SQL
+// so concurrent calls or transient read errors can never roll back the epoch.
 func (d *DB) BumpSessionEpoch() (int64, error) {
-	next := d.SessionEpoch() + 1
-	if err := d.SetSetting(settingSessionEpoch, strconv.FormatInt(next, 10)); err != nil {
+	var next int64
+	err := d.QueryRow(`
+INSERT INTO settings(key, value) VALUES ($1, '2')
+ON CONFLICT(key) DO UPDATE
+SET value = ((CASE WHEN settings.value ~ '^[0-9]+$' THEN settings.value::bigint ELSE 1 END) + 1)::text
+RETURNING value::bigint`, settingSessionEpoch).Scan(&next)
+	if err != nil {
 		return 0, err
 	}
 	return next, nil

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -21,14 +22,30 @@ import (
 
 const ModeEnv = "ARTEX_TOOL_SANDBOX"
 
-// Mode is read at this configuration boundary; callers pass only validated
-// execution inputs inward. Strict isolation is opt-in until networked task
-// namespaces are available; "host" remains the compatible default.
+// Mode automatically enables strict Linux bubblewrap "sandbox" isolation
+// whenever bwrap is available on the host (or when ARTEX_TOOL_SANDBOX=sandbox
+// is set explicitly, which fails closed if bwrap is missing). Operators must
+// explicitly set ARTEX_TOOL_SANDBOX=host to opt out of sandboxing on hosts
+// where bwrap is installed.
 func Mode() string {
-	if strings.EqualFold(strings.TrimSpace(os.Getenv(ModeEnv)), "sandbox") {
+	return modeWithEnv(os.Getenv(ModeEnv), runtime.GOOS, func(name string) bool {
+		_, err := exec.LookPath(name)
+		return err == nil
+	})
+}
+
+func modeWithEnv(raw, goos string, hasBinary func(string) bool) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "sandbox":
 		return "sandbox"
+	case "host":
+		return "host"
+	default:
+		if goos == "linux" && hasBinary != nil && hasBinary("bwrap") {
+			return "sandbox"
+		}
+		return "host"
 	}
-	return "host"
 }
 
 func Enabled() bool { return Mode() == "sandbox" }

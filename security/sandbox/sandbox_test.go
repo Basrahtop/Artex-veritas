@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -13,14 +14,22 @@ import (
 	actool "github.com/Autumn-27/norma/tool"
 )
 
-func TestModeDefaultsToCompatibleHost(t *testing.T) {
-	t.Setenv(ModeEnv, "")
-	if Enabled() {
-		t.Fatal("existing scanning must remain compatible by default")
+func TestModeDefaultsToSandboxAndAllowsExplicitHost(t *testing.T) {
+	// When bwrap is available on Linux and env is unset, sandbox MUST be enabled by default.
+	if got := modeWithEnv("", "linux", func(string) bool { return true }); got != "sandbox" {
+		t.Fatalf("expected unset %s on Linux with bwrap to default to sandbox, got %q", ModeEnv, got)
+	}
+	// Explicit host opt-out disables sandbox even when bwrap is installed.
+	if got := modeWithEnv("host", "linux", func(string) bool { return true }); got != "host" {
+		t.Fatalf("expected explicit host opt-out to yield host, got %q", got)
+	}
+	// Explicit sandbox stays strict even when bwrap is missing (fail closed in Run).
+	if got := modeWithEnv("sandbox", "linux", func(string) bool { return false }); got != "sandbox" {
+		t.Fatalf("expected explicit sandbox to yield sandbox, got %q", got)
 	}
 	t.Setenv(ModeEnv, "sandbox")
 	if !Enabled() {
-		t.Fatal("strict sandbox mode must be explicit")
+		t.Fatal("strict sandbox mode must remain enabled when explicitly set")
 	}
 }
 
@@ -89,6 +98,9 @@ func TestRunRejectsSecretEnvironment(t *testing.T) {
 func TestBubblewrapCanary(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("requires Linux namespaces")
+	}
+	if _, err := exec.LookPath("bwrap"); err != nil {
+		t.Skip("bwrap binary not installed in this environment")
 	}
 	t.Setenv(ModeEnv, "sandbox")
 	root, outside := t.TempDir(), t.TempDir()

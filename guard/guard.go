@@ -178,7 +178,7 @@ func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
 	// The allowlist only sees HTTP(S) through the recording proxy. Tools that
 	// dial their own sockets bypass it entirely, so in enforce mode they are
 	// refused rather than silently leaving the guarded path.
-	if ev.ToolName == "Bash" && g.egressEnforce.Load() && !g.egressAllowsAll.Load() && usesNonProxyEgress(cmd) {
+	if isShellTool(ev.ToolName) && g.egressEnforce.Load() && !g.egressAllowsAll.Load() && usesNonProxyEgress(cmd) {
 		g.emitEvent(ctx, audit.TypeToolBlocked, audit.SeverityHigh, ev.ToolName, map[string]any{
 			"reason": "non-HTTP egress bypasses the allowlist",
 		})
@@ -471,11 +471,25 @@ func (g *Guard) Audit() []AuditEntry {
 	return out
 }
 
+func isShellTool(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "bash", "shell", "terminal", "exec", "sh", "zsh":
+		return true
+	default:
+		return false
+	}
+}
+
 // nonProxyEgressRe matches commands that open their own sockets instead of
-// going through HTTP_PROXY. It is deliberately narrow: the point is to stop the
-// obvious bypass, not to pretend Bash can be fully inspected.
-var nonProxyEgressRe = regexp.MustCompile(`(?i)(?:^|[;&|]\s*)(?:sudo\s+)?(nc|ncat|netcat|socat|ssh|scp|sftp|telnet|dig|nslookup|host)\b`)
+// going through HTTP_PROXY, including across newlines, pipes, command chains,
+// and command substitutions (`$()`, backticks).
+var nonProxyEgressRe = regexp.MustCompile(`(?im)(?:^|[;&|\n\r` + "`" + `]\s*|\$\(\s*)(?:sudo\s+)?(nc|ncat|netcat|socat|ssh|scp|sftp|telnet|dig|nslookup|host)\b`)
 
 func usesNonProxyEgress(command string) bool {
+	for _, line := range strings.Split(strings.ReplaceAll(command, "\r\n", "\n"), "\n") {
+		if nonProxyEgressRe.MatchString(strings.TrimSpace(line)) {
+			return true
+		}
+	}
 	return nonProxyEgressRe.MatchString(strings.TrimSpace(command))
 }

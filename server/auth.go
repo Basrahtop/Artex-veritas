@@ -356,8 +356,8 @@ func (s *Server) currentSetupToken() string {
 		return ""
 	}
 	s.setupToken = tok
-	log.Printf("[auth] the admin password has not been set yet. Setup token: %s", tok)
-	log.Print("[auth] enter the value above in the \"Setup token\" field on the first screen (/setup), or send it as setup_token in the POST /api/auth/init body. This token is never sent over the network and is only visible in this console log")
+	_, _ = fmt.Fprintf(os.Stderr, "[auth] first-run setup token (local console only): %s\n", tok)
+	log.Print("[auth] the admin password has not been set yet. A one-time setup token was printed to local stderr (omitted from the network log stream). Enter it on /setup or send it as setup_token in POST /api/auth/init")
 	return s.setupToken
 }
 

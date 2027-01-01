@@ -3,8 +3,11 @@ package selfupdate
 import (
 	"archive/zip"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,7 +19,12 @@ import (
 )
 
 // sumsAsset 是 release.yml 生成的校验和清单，覆盖 Release 里全部 zip。
-const sumsAsset = "SHA256SUMS"
+const (
+	sumsAsset              = "SHA256SUMS"
+	sumsSigAsset           = "SHA256SUMS.sig"
+	UpdatePubKeyEnv        = "ARTEX_UPDATE_PUBKEY"
+	AllowUnsignedUpdateEnv = "ARTEX_ALLOW_UNSIGNED_UPDATE"
+)
 
 // maxBinarySize 限制解压出来的二进制体积，防止畸形 zip 把磁盘写满。
 const maxBinarySize = 512 << 20 // 512 MiB
@@ -63,8 +71,11 @@ func Stage(ctx context.Context, c *http.Client, rel *Release, currentVersion str
 	}
 
 	prog(PhaseDownload, 0, "체크섬 목록을 가져오는 중…")
-	sums, err := fetchSums(ctx, c, rel)
+	sums, rawSums, err := fetchSums(ctx, c, rel)
 	if err != nil {
+		return err
+	}
+	if err := verifyReleaseChecksumsSignature(ctx, c, rel, rawSums); err != nil {
 		return err
 	}
 	want, ok := sums[name]
@@ -127,27 +138,100 @@ func Stage(ctx context.Context, c *http.Client, rel *Release, currentVersion str
 	return nil
 }
 
-// fetchSums 下载并解析 SHA256SUMS，返回 文件名 → 十六进制摘要。
-func fetchSums(ctx context.Context, c *http.Client, rel *Release) (map[string]string, error) {
+// ParseEd25519PublicKey decodes a 32-byte Ed25519 public key from hex or base64.
+func ParseEd25519PublicKey(raw string) (ed25519.PublicKey, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil, errors.New("empty update public key")
+	}
+	if b, err := hex.DecodeString(s); err == nil && len(b) == ed25519.PublicKeySize {
+		return ed25519.PublicKey(b), nil
+	}
+	if b, err := base64.StdEncoding.DecodeString(s); err == nil && len(b) == ed25519.PublicKeySize {
+		return ed25519.PublicKey(b), nil
+	}
+	return nil, fmt.Errorf("invalid Ed25519 public key (expected %d-byte hex or base64)", ed25519.PublicKeySize)
+}
+
+// VerifyChecksumsSignature verifies an Ed25519 signature (raw 64 bytes, hex,
+// or base64) over the raw SHA256SUMS manifest bytes.
+func VerifyChecksumsSignature(rawSums, sigRaw []byte, pubKey ed25519.PublicKey) error {
+	if len(pubKey) != ed25519.PublicKeySize {
+		return errors.New("invalid Ed25519 public key length")
+	}
+	var sig []byte
+	trimmed := strings.TrimSpace(string(sigRaw))
+	switch {
+	case len(sigRaw) == ed25519.SignatureSize:
+		sig = sigRaw
+	case len(trimmed) == ed25519.SignatureSize*2:
+		b, err := hex.DecodeString(trimmed)
+		if err != nil {
+			return fmt.Errorf("invalid hex signature: %w", err)
+		}
+		sig = b
+	default:
+		b, err := base64.StdEncoding.DecodeString(trimmed)
+		if err != nil || len(b) != ed25519.SignatureSize {
+			return errors.New("invalid Ed25519 signature encoding or length")
+		}
+		sig = b
+	}
+	if !ed25519.Verify(pubKey, rawSums, sig) {
+		return errors.New("cryptographic Ed25519 signature verification failed for SHA256SUMS")
+	}
+	return nil
+}
+
+func verifyReleaseChecksumsSignature(ctx context.Context, c *http.Client, rel *Release, rawSums []byte) error {
+	if strings.EqualFold(strings.TrimSpace(os.Getenv(AllowUnsignedUpdateEnv)), "true") {
+		return nil
+	}
+	pubRaw := strings.TrimSpace(os.Getenv(UpdatePubKeyEnv))
+	if pubRaw == "" {
+		return fmt.Errorf("unsigned update rejected: cryptographic Ed25519 signature verification required (set %s to pinned release public key)", UpdatePubKeyEnv)
+	}
+	pubKey, err := ParseEd25519PublicKey(pubRaw)
+	if err != nil {
+		return fmt.Errorf("unsigned update rejected: %w", err)
+	}
+	sigAsset, ok := rel.FindAsset(sumsSigAsset)
+	if !ok {
+		return fmt.Errorf("unsigned update rejected: release is missing %s cryptographic signature", sumsSigAsset)
+	}
+	body, err := get(ctx, c, sigAsset.URL)
+	if err != nil {
+		return fmt.Errorf("download %s failed: %w", sumsSigAsset, err)
+	}
+	defer body.Close()
+	sigRaw, err := io.ReadAll(io.LimitReader(body, 8192))
+	if err != nil {
+		return fmt.Errorf("read %s failed: %w", sumsSigAsset, err)
+	}
+	return VerifyChecksumsSignature(rawSums, sigRaw, pubKey)
+}
+
+// fetchSums 下载并解析 SHA256SUMS，返回 文件名 → 十六进制摘要 与原始清单字节。
+func fetchSums(ctx context.Context, c *http.Client, rel *Release) (map[string]string, []byte, error) {
 	asset, ok := rel.FindAsset(sumsAsset)
 	if !ok {
-		return nil, fmt.Errorf("이 릴리스에 %s 항목이 없어 무결성을 검증할 수 없으므로 업데이트를 거부합니다", sumsAsset)
+		return nil, nil, fmt.Errorf("이 릴리스에 %s 항목이 없어 무결성을 검증할 수 없으므로 업데이트를 거부합니다", sumsAsset)
 	}
 	body, err := get(ctx, c, asset.URL)
 	if err != nil {
-		return nil, fmt.Errorf("%s 내려받기 실패: %w", sumsAsset, err)
+		return nil, nil, fmt.Errorf("%s 내려받기 실패: %w", sumsAsset, err)
 	}
 	defer body.Close()
 
 	raw, err := io.ReadAll(io.LimitReader(body, 1<<20))
 	if err != nil {
-		return nil, fmt.Errorf("%s 읽기 실패: %w", sumsAsset, err)
+		return nil, nil, fmt.Errorf("%s 읽기 실패: %w", sumsAsset, err)
 	}
 	out := parseSums(string(raw))
 	if len(out) == 0 {
-		return nil, fmt.Errorf("%s 내용이 비어 있거나 형식을 인식할 수 없습니다", sumsAsset)
+		return nil, nil, fmt.Errorf("%s 내용이 비어 있거나 형식을 인식할 수 없습니다", sumsAsset)
 	}
-	return out, nil
+	return out, raw, nil
 }
 
 // parseSums 解析 sha256sum 风格的清单，返回 文件名 → 十六进制摘要。
