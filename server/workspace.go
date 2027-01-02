@@ -39,22 +39,81 @@ const (
 )
 
 // wsResolve maps a user-supplied relative path to an absolute path INSIDE the work
-// dir. It returns ok=false if the path would escape the root. filepath.Clean on a
-// rooted copy collapses any ".." so nothing can climb above the root.
+// dir, enforcing both lexical containment and canonical EvalSymlinks containment
+// (resolving the nearest existing ancestor for not-yet-created paths) so symlinks
+// inside the workspace can never read, write, upload, or delete outside the root.
 func (s *Server) wsResolve(rel string) (string, bool) {
-	base := filepath.Clean(s.m.dir)
-	rel = strings.TrimPrefix(strings.TrimSpace(rel), "/")
-	clean := filepath.Clean("/" + rel) // e.g. "/a/../../etc" → "/etc" (still rooted at "/")
-	abs := filepath.Clean(filepath.Join(base, clean))
-	if abs != base && !strings.HasPrefix(abs, base+string(os.PathSeparator)) {
+	if s.m == nil || strings.TrimSpace(s.m.dir) == "" {
 		return "", false
 	}
-	return abs, true
+	base, err := filepath.Abs(filepath.Clean(s.m.dir))
+	if err != nil {
+		return "", false
+	}
+	realBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		realBase = base
+	}
+	rel = strings.TrimPrefix(strings.TrimSpace(rel), "/")
+	clean := filepath.Clean("/" + rel) // e.g. "/a/../../etc" → "/etc" (still rooted at "/")
+	abs := filepath.Clean(filepath.Join(realBase, clean))
+	if !isWithinRoot(realBase, abs) {
+		return "", false
+	}
+	// Resolve symlinks on abs (or its nearest existing ancestor for creates/uploads)
+	// and verify the canonical target remains strictly inside realBase.
+	resolved, ok := resolveExistingOrParent(realBase, abs)
+	if !ok {
+		return "", false
+	}
+	return resolved, true
+}
+
+func isWithinRoot(realRoot, target string) bool {
+	rel, err := filepath.Rel(realRoot, target)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)))
+}
+
+func resolveExistingOrParent(realRoot, abs string) (string, bool) {
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		if !isWithinRoot(realRoot, resolved) {
+			return "", false
+		}
+		return resolved, true
+	}
+	// Walk upward until we hit an existing ancestor, resolve its symlinks,
+	// then re-attach the non-existent tail components.
+	var tail []string
+	cur := abs
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", false
+		}
+		tail = append([]string{filepath.Base(cur)}, tail...)
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			if !isWithinRoot(realRoot, resolved) {
+				return "", false
+			}
+			joined := filepath.Join(append([]string{resolved}, tail...)...)
+			if !isWithinRoot(realRoot, joined) {
+				return "", false
+			}
+			return joined, true
+		}
+	}
 }
 
 // wsRel renders an absolute path back as a workspace-relative path (forward slashes).
 func (s *Server) wsRel(abs string) string {
 	base := filepath.Clean(s.m.dir)
+	if rb, err := filepath.EvalSymlinks(base); err == nil {
+		base = rb
+	}
 	rel, err := filepath.Rel(base, abs)
 	if err != nil || rel == "." {
 		return ""
@@ -256,6 +315,7 @@ func (s *Server) wsUpload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, errWsUploadParse+err.Error())
 		return
 	}
+	defer r.MultipartForm.RemoveAll()
 	files := r.MultipartForm.File["file"]
 	if len(files) == 0 {
 		writeErr(w, 400, errWsNoUploadFile)

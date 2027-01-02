@@ -42,7 +42,8 @@ func TestAnalysisRBACMatrix(t *testing.T) {
 		{http.MethodPost, "/api/v1/security/analysis/benchmarks", "security_operator", true},
 		{http.MethodGet, "/api/v1/security/analysis/witness", "viewer", true},
 		{http.MethodPost, "/api/v1/security/analysis/witness/run", "operator", false},
-		{http.MethodPost, "/api/v1/security/analysis/witness/run", "security_operator", true},
+		{http.MethodPost, "/api/v1/security/analysis/witness/run", "security_operator", false},
+		{http.MethodPost, "/api/v1/security/analysis/witness/run", "admin", true},
 		{http.MethodPost, "/api/v1/security/analysis/compliance/sboms/generate", "operator", false},
 		{http.MethodPost, "/api/v1/security/analysis/compliance/sboms/generate", "security_operator", true},
 		// Approve/Reject routes require approver / security_admin / admin (NOT security_operator)
@@ -62,7 +63,8 @@ func TestAnalysisRBACMatrix(t *testing.T) {
 }
 
 func TestAnalysisAnalyzerProbeAndSliceEndpoint(t *testing.T) {
-	srv := &Server{}
+	repo := t.TempDir()
+	srv := &Server{m: &Manager{dir: repo}}
 	// 1. Analyzer probe works without DB
 	rec := httptest.NewRecorder()
 	srv.analysisDetectAnalyzers(rec, httptest.NewRequest(http.MethodGet, "/api/v1/security/analysis/sast/analyzers", nil))
@@ -77,7 +79,6 @@ func TestAnalysisAnalyzerProbeAndSliceEndpoint(t *testing.T) {
 	}
 
 	// 2. Code slice endpoint enforces path jail and returns enclosing symbol
-	repo := t.TempDir()
 	if err := os.WriteFile(filepath.Join(repo, "app.go"), []byte("package main\n\nfunc checkAuth(tok string) bool {\n\treturn tok != \"\"\n}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}

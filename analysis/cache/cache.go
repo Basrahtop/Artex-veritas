@@ -679,7 +679,7 @@ func (s *JSONFileStore) Put(rec CachedFileRecord) error {
 	return nil
 }
 
-// Save atomically persists the store to disk via temp file + rename.
+// Save atomically persists the store to disk via unique temp file + rename.
 func (s *JSONFileStore) Save() error {
 	s.mu.RLock()
 	raw, err := json.MarshalIndent(s.records, "", "  ")
@@ -687,14 +687,37 @@ func (s *JSONFileStore) Save() error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
+	dir := filepath.Dir(s.path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+	f, err := os.CreateTemp(dir, ".artex-cache-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, s.path)
+	tmpPath := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, s.path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func round1(v float64) float64 { return math.Round(v*10) / 10 }

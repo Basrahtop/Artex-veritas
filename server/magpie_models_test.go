@@ -9,6 +9,7 @@ import (
 )
 
 func TestListModelsPreservesMagpieRoutingGroups(t *testing.T) {
+	t.Setenv("ARTEX_ALLOW_PRIVATE_EGRESS", "true")
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/models" {
 			t.Errorf("path=%q, want /v1/models", r.URL.Path)

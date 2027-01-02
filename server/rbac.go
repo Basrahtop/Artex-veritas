@@ -67,20 +67,57 @@ func rolePermission(role string) rolePerm {
 	case "auditor", "viewer":
 		return permRead
 	default:
-		return permRead
+		// Fail closed for any unknown or uninitialized role.
+		return 0
 	}
 }
 
-// requiredPermission maps the request to the capability it needs. Approval and
-// release transitions are high-risk; ordinary security edits need
-// security_operator; everything else mutating needs operator.
+// isAdminOnlyRoute identifies high-privilege system configuration, software
+// update, host-code execution, LLM credential, and extension routes that must
+// never be writable by the operator role.
+func isAdminOnlyRoute(p string, read bool) bool {
+	if strings.HasPrefix(p, "/api/v1/security/users") || strings.HasSuffix(p, "/emergency-stop") {
+		return true
+	}
+	if read {
+		return false
+	}
+	adminPrefixes := []string{
+		"/api/update",
+		"/api/settings",
+		"/api/mcp",
+		"/api/custom-tools",
+		"/api/skills",
+		"/api/llm",
+		"/api/sync/",
+		"/api/local-gateways",
+		"/api/commands",
+		"/api/analysis/witness",
+		"/api/analysis/patch/apply-branch",
+		"/api/v1/analysis/witness",
+		"/api/v1/analysis/patches/apply-branch",
+		"/api/v1/security/analysis/witness",
+		"/api/v1/security/analysis/patches/apply-branch",
+	}
+	for _, pref := range adminPrefixes {
+		if p == pref || strings.HasPrefix(p, pref+"/") || strings.HasSuffix(pref, "/") && strings.HasPrefix(p, pref) {
+			return true
+		}
+	}
+	return false
+}
+
+// requiredPermission maps the request to the capability it needs. System
+// administration and host-execution routes require admin; approval and release
+// transitions require security_approve; security edits require security_write;
+// ordinary operational mutations require operator.
 func requiredPermission(r *http.Request) rolePerm {
 	p := r.URL.Path
 	read := r.Method == http.MethodGet || r.Method == http.MethodHead
-	if strings.HasPrefix(p, "/api/v1/security/users") {
+	if isAdminOnlyRoute(p, read) {
 		return permAdmin
 	}
-	if strings.HasSuffix(p, "/emergency-stop") {
+	if r.Method == http.MethodDelete && (strings.HasPrefix(p, "/api/evidences") || strings.HasPrefix(p, "/api/evidence")) {
 		return permAdmin
 	}
 	if strings.HasPrefix(p, "/api/v1/security/") {
@@ -110,6 +147,9 @@ func requiredPermission(r *http.Request) rolePerm {
 
 func authorize(r *http.Request, id authIdentity) bool {
 	need := requiredPermission(r)
+	if need == 0 {
+		return false
+	}
 	return rolePermission(id.Role)&need == need
 }
 
@@ -128,6 +168,19 @@ func (s *Server) requirePermission(next http.Handler) http.Handler {
 
 func (id authIdentity) isBuiltinAdmin() bool {
 	return strings.EqualFold(id.Username, "ARTEX")
+}
+
+// canManageTargetAdmin prevents delegated admin accounts from resetting,
+// demoting, disabling, or deleting peer admin accounts; only the built-in
+// ARTEX super-admin may manage other admin accounts.
+func canManageTargetUser(caller authIdentity, target *db.SecurityUser) bool {
+	if target == nil {
+		return false
+	}
+	if target.Role == "admin" && !caller.isBuiltinAdmin() {
+		return false
+	}
+	return true
 }
 
 // --- user management API (admin only, enforced by requiredPermission) ---
@@ -204,8 +257,22 @@ func (s *Server) secUpdateUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad json: "+err.Error())
 		return
 	}
-	if !db.ValidSecurityRole(req.Role) || (req.Role == "admin" && !identityFrom(r).isBuiltinAdmin()) {
+	caller := identityFrom(r)
+	if !db.ValidSecurityRole(req.Role) || (req.Role == "admin" && !caller.isBuiltinAdmin()) {
 		writeErr(w, 400, "unknown or unauthorized role")
+		return
+	}
+	target, err := pg.GetSecurityUserByID(id)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if target == nil {
+		writeErr(w, 404, "user not found")
+		return
+	}
+	if !canManageTargetUser(caller, target) {
+		writeErr(w, http.StatusForbidden, "only built-in ARTEX admin can modify an admin account")
 		return
 	}
 	u, err := pg.UpdateSecurityUser(id, req.Role, req.Enabled)
@@ -213,7 +280,7 @@ func (s *Server) secUpdateUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, err.Error())
 		return
 	}
-	log.Printf("[rbac] user %q updated by %q: role=%s enabled=%v", u.Username, identityFrom(r).Username, u.Role, u.Enabled)
+	log.Printf("[rbac] user %q updated by %q: role=%s enabled=%v", u.Username, caller.Username, u.Role, u.Enabled)
 	writeJSON(w, 200, u)
 }
 
@@ -238,6 +305,20 @@ func (s *Server) secResetUserPassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "password must be 8-72 bytes")
 		return
 	}
+	caller := identityFrom(r)
+	target, err := pg.GetSecurityUserByID(id)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if target == nil {
+		writeErr(w, 404, "user not found")
+		return
+	}
+	if !canManageTargetUser(caller, target) {
+		writeErr(w, http.StatusForbidden, "only built-in ARTEX admin can reset an admin password")
+		return
+	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
 	if err != nil {
 		writeErr(w, 500, "password hash failed")
@@ -247,7 +328,7 @@ func (s *Server) secResetUserPassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, err.Error())
 		return
 	}
-	log.Printf("[rbac] password reset for user id %d by %q", id, identityFrom(r).Username)
+	log.Printf("[rbac] password reset for user id %d by %q", id, caller.Username)
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -261,10 +342,24 @@ func (s *Server) secDeleteUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad user id")
 		return
 	}
+	caller := identityFrom(r)
+	target, err := pg.GetSecurityUserByID(id)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if target == nil {
+		writeErr(w, 404, "user not found")
+		return
+	}
+	if !canManageTargetUser(caller, target) {
+		writeErr(w, http.StatusForbidden, "only built-in ARTEX admin can delete an admin account")
+		return
+	}
 	if err := pg.DeleteSecurityUser(id); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	log.Printf("[rbac] user id %d deleted by %q", id, identityFrom(r).Username)
+	log.Printf("[rbac] user id %d deleted by %q", id, caller.Username)
 	writeJSON(w, 200, map[string]any{"deleted": id})
 }

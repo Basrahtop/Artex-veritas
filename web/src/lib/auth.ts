@@ -1,5 +1,5 @@
-const TOKEN_KEY = "artex_token";
-const COOKIE_MAX_AGE = 7 * 24 * 60 * 60; // 7 天（秒）
+const USER_META_KEY = "artex_user";
+const LEGACY_TOKEN_KEY = "artex_token";
 
 export interface CurrentUser {
   id: string;
@@ -10,38 +10,61 @@ export interface CurrentUser {
   role: string;
 }
 
+function parseUserFromJWT(token: string): CurrentUser | null {
+  try {
+    const parts = token.split(".");
+    if (parts.length !== 3) return null;
+    const payload = JSON.parse(atob(parts[1].replace(/-/g, "+").replace(/_/g, "/")));
+    const username: string = payload.sub ?? "ARTEX";
+    const role: string = payload.role ?? "viewer";
+    return { id: "1", name: username, username, email: "", avatar: "", role };
+  } catch {
+    return null;
+  }
+}
+
 export const auth = {
+  // Returns a non-secret session indicator when authenticated via the server-set
+  // HttpOnly cookie (raw JWTs are never stored in localStorage or JS cookies).
   getToken(): string | null {
     if (typeof window === "undefined") return null;
-    // Mock demo：无真实登录，返回一个假 token 让路由守卫放行、直接进主界面。
-    return localStorage.getItem(TOKEN_KEY) ?? (process.env.NEXT_PUBLIC_MOCK === "1" ? "mock-demo" : null);
+    if (sessionStorage.getItem(USER_META_KEY)) return "cookie-session";
+    return process.env.NEXT_PUBLIC_MOCK === "1" ? "mock-demo" : null;
   },
 
   setToken(token: string): void {
-    localStorage.setItem(TOKEN_KEY, token);
-    // 同步写 cookie，供 Next.js middleware 服务端读取
-    document.cookie = `${TOKEN_KEY}=${encodeURIComponent(token)}; path=/; max-age=${COOKIE_MAX_AGE}; SameSite=Lax`;
+    if (typeof window === "undefined") return;
+    // Remove any legacy plaintext JWT left in localStorage from older versions.
+    localStorage.removeItem(LEGACY_TOKEN_KEY);
+    const user = parseUserFromJWT(token);
+    if (user) {
+      sessionStorage.setItem(USER_META_KEY, JSON.stringify(user));
+    }
   },
 
   clearToken(): void {
-    localStorage.removeItem(TOKEN_KEY);
-    document.cookie = `${TOKEN_KEY}=; path=/; max-age=0`;
+    if (typeof window === "undefined") return;
+    localStorage.removeItem(LEGACY_TOKEN_KEY);
+    sessionStorage.removeItem(USER_META_KEY);
+    // Ask the backend to clear the HttpOnly session cookie.
+    void fetch("/api/auth/logout", {
+      method: "POST",
+      credentials: "include",
+      headers: { "X-Requested-With": "XMLHttpRequest" },
+    }).catch(() => {});
   },
 
-  // 从 JWT payload 的 sub 字段解析当前用户，仅用于展示，不做签名验证。
   getCurrentUser(): CurrentUser | null {
-    const token = this.getToken();
-    if (!token) return null;
+    if (typeof window === "undefined") return null;
     try {
-      const parts = token.split(".");
-      if (parts.length !== 3) return null;
-      // base64url → base64
-      const payload = JSON.parse(atob(parts[1].replace(/-/g, "+").replace(/_/g, "/")));
-      const username: string = payload.sub ?? "ARTEX";
-      const role: string = payload.role ?? "viewer";
-      return { id: "1", name: username, username, email: "", avatar: "", role };
+      const raw = sessionStorage.getItem(USER_META_KEY);
+      if (raw) return JSON.parse(raw) as CurrentUser;
     } catch {
-      return null;
+      // Ignore malformed sessionStorage metadata.
     }
+    if (process.env.NEXT_PUBLIC_MOCK === "1") {
+      return { id: "1", name: "ARTEX", username: "ARTEX", email: "", avatar: "", role: "admin" };
+    }
+    return null;
   },
 };

@@ -19,6 +19,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/Autumn-27/artex/security/policy"
 )
 
 // CapabilityStatus is a strict, machine-evaluated status for each framework capability.
@@ -445,8 +447,29 @@ func InspectRepoScope(ctx context.Context, repoDir string, filesAudited int) Rep
 	out.RepoDir = real
 
 	if gitBin, err := exec.LookPath("git"); err == nil {
+		scrubbedEnv := func() []string {
+			raw := os.Environ()
+			env := make([]string, 0, len(raw)+2)
+			for _, kv := range raw {
+				if i := strings.IndexByte(kv, '='); i > 0 && policy.IsSecretEnvName(kv[:i]) {
+					continue
+				}
+				env = append(env, kv)
+			}
+			env = append(env, "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1")
+			return env
+		}()
 		runGit := func(args ...string) (string, error) {
-			cmd := exec.CommandContext(ctx, gitBin, append([]string{"-C", real}, args...)...)
+			fullArgs := append([]string{
+				"-C", real,
+				"-c", "core.hooksPath=/dev/null",
+				"-c", "core.fsmonitor=false",
+				"-c", "protocol.file.allow=never",
+				"-c", "filter.lfs.smudge=",
+				"-c", "filter.lfs.clean=",
+			}, args...)
+			cmd := exec.CommandContext(ctx, gitBin, fullArgs...)
+			cmd.Env = scrubbedEnv
 			raw, gerr := cmd.Output()
 			return strings.TrimSpace(string(raw)), gerr
 		}

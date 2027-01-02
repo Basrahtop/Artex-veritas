@@ -766,6 +766,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/auth/status", s.authStatus)
 	mux.HandleFunc("POST /api/auth/init", s.authInit)
 	mux.HandleFunc("POST /api/auth/login", s.authLogin)
+	mux.HandleFunc("POST /api/auth/logout", s.authLogout)
 	mux.HandleFunc("GET /api/auth/me", s.authMe)
 	mux.HandleFunc("POST /api/auth/change-password", s.authChangePassword)
 
@@ -1602,13 +1603,21 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	// 见 TestConnection)。opencode zen 等强制要求 x-opencode-session 的端点，缺了它
 	// 直接 400，必须在测试路径上也带上，否则"对话通、测试 400"。
 	cfg.SessionHeaderKey = req.SessionHeaderKey
-	// API Key 解析优先级：表单输入 > 指定 profile 存的 key > 全局配置的 key。
-	// 已存 profile 的 key 不回传浏览器，所以测试已存配置时表单为空，需从 DB 取。
-	// 会话头名同理：表单未带时用已存 profile 的值兜底。
+	// API key resolution with strict origin pinning: never transmit a stored
+	// profile or global API key when the caller overrides base_url to a
+	// different origin (SSRF / API key exfiltration defense).
+	reqBase := strings.TrimSpace(req.BaseURL)
 	if req.ProfileID != nil && (cfg.APIKey == "" || cfg.SessionHeaderKey == "") {
 		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
 			if cfg.APIKey == "" {
+				if reqBase != "" && strings.TrimSpace(p.BaseURL) != "" && !sameOriginURL(reqBase, p.BaseURL) {
+					writeJSON(w, 200, map[string]any{"ok": false, "error": "refusing to send stored profile API key to a different base_url origin; supply api_key explicitly"})
+					return
+				}
 				cfg.APIKey = p.APIKey
+				if reqBase == "" {
+					cfg.BaseURL = p.BaseURL
+				}
 			}
 			if cfg.SessionHeaderKey == "" {
 				cfg.SessionHeaderKey = p.SessionHeaderKey
@@ -1617,8 +1626,16 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	}
 	if cfg.APIKey == "" {
 		s.cfgMu.Lock()
-		cfg.APIKey = s.llmCfg.APIKey
+		globalKey := s.llmCfg.APIKey
+		globalBase := s.llmCfg.BaseURL
 		s.cfgMu.Unlock()
+		if globalKey != "" {
+			if reqBase != "" && strings.TrimSpace(globalBase) != "" && !sameOriginURL(reqBase, globalBase) {
+				writeJSON(w, 200, map[string]any{"ok": false, "error": "refusing to send stored global API key to a different base_url origin; supply api_key explicitly"})
+				return
+			}
+			cfg.APIKey = globalKey
+		}
 	}
 	if cfg.APIKey == "" {
 		writeJSON(w, 200, map[string]any{"ok": false, "error": trMsg(errLLMTestNoAPIKey)})

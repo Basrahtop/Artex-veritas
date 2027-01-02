@@ -77,6 +77,18 @@ func (d *DB) GetSecurityUser(username string) (*SecurityUser, error) {
 	return &u, nil
 }
 
+// GetSecurityUserByID returns nil, nil when the user id is unknown.
+func (d *DB) GetSecurityUserByID(id int64) (*SecurityUser, error) {
+	u, err := scanSecurityUser(d.QueryRow(`SELECT `+securityUserCols+` FROM sec_users WHERE id=$1`, id))
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &u, nil
+}
+
 func (d *DB) CreateSecurityUser(username, passwordHash, role string) (*SecurityUser, error) {
 	if !ValidSecurityRole(role) {
 		return nil, fmt.Errorf("unknown role %q", role)
@@ -101,7 +113,11 @@ func (d *DB) UpdateSecurityUser(id int64, role string, enabled bool) (*SecurityU
 		return nil, fmt.Errorf("unknown role %q", role)
 	}
 	u, err := scanSecurityUser(d.QueryRow(`
-UPDATE sec_users SET role=$2, enabled=$3 WHERE id=$1
+UPDATE sec_users
+SET role=$2,
+    enabled=$3,
+    token_version=CASE WHEN role<>$2 OR enabled<>$3 THEN token_version+1 ELSE token_version END
+WHERE id=$1
 RETURNING `+securityUserCols, id, role, enabled))
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("user not found")

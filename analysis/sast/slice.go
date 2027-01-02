@@ -197,6 +197,9 @@ func findCallers(realRoot, originRel string, originLine int, symbol string) []Ca
 			}
 			return nil
 		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			return nil
+		}
 		visited++
 		if visited > maxCallerWalk || len(refs) >= maxCallerRefs {
 			return filepath.SkipAll
@@ -208,12 +211,20 @@ func findCallers(realRoot, originRel string, originLine int, symbol string) []Ca
 		if !isSourceExtension(filepath.Ext(d.Name())) {
 			return nil
 		}
+		resolved, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			return nil
+		}
+		relCheck, err := filepath.Rel(realRoot, resolved)
+		if err != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
+			return nil
+		}
 		rel, err := filepath.Rel(realRoot, path)
 		if err != nil {
 			return nil
 		}
 		relSlash := filepath.ToSlash(rel)
-		f, err := os.Open(path)
+		f, err := os.Open(resolved)
 		if err != nil {
 			return nil
 		}

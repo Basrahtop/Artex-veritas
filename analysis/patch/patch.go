@@ -89,6 +89,34 @@ func ValidateUnifiedDiff(diffText string) (*DiffSummary, error) {
 		if strings.HasPrefix(line, "GIT binary patch") || strings.HasPrefix(line, "Binary files ") {
 			return nil, errors.New("binary diffs are not permitted")
 		}
+		// Reject Git extended rename/copy/symlink-mode headers that can smuggle
+		// unvalidated destination paths or create symlinks during `git apply`.
+		if strings.HasPrefix(line, "rename from ") || strings.HasPrefix(line, "rename to ") ||
+			strings.HasPrefix(line, "copy from ") || strings.HasPrefix(line, "copy to ") {
+			return nil, fmt.Errorf("git rename/copy extended headers are not permitted in diff: %q", line)
+		}
+		if strings.HasPrefix(line, "new file mode ") || strings.HasPrefix(line, "old mode ") ||
+			strings.HasPrefix(line, "new mode ") || strings.HasPrefix(line, "deleted file mode ") {
+			modeFields := strings.Fields(line)
+			if len(modeFields) > 0 && strings.HasPrefix(modeFields[len(modeFields)-1], "120") {
+				return nil, fmt.Errorf("symlink file mode is not permitted in diff: %q", line)
+			}
+		}
+		if strings.HasPrefix(line, "diff --git ") {
+			if strings.ContainsAny(line, `"\`) {
+				return nil, fmt.Errorf("quoted or escaped path in diff --git header is not permitted: %q", line)
+			}
+			fields := strings.Fields(line)
+			if len(fields) >= 4 {
+				if _, err := validateDiffPath(fields[2]); err != nil {
+					return nil, err
+				}
+				if _, err := validateDiffPath(fields[3]); err != nil {
+					return nil, err
+				}
+			}
+			continue
+		}
 		if strings.HasPrefix(line, "--- ") || strings.HasPrefix(line, "+++ ") {
 			rawPath := strings.TrimSpace(line[4:])
 			// Strip optional timestamp after tab.
@@ -143,23 +171,26 @@ func ValidateUnifiedDiff(diffText string) (*DiffSummary, error) {
 
 func validateDiffPath(raw string) (string, error) {
 	p := strings.TrimSpace(raw)
-	p = strings.Trim(p, `"`)
+	// Reject C-quoted or backslash-escaped paths (e.g. "\056\056/outside") that
+	// Git unescapes after naive string validation.
+	if strings.ContainsAny(p, `"'\`) {
+		return "", fmt.Errorf("quoted or escaped diff path is forbidden: %q", raw)
+	}
 	if strings.HasPrefix(p, "a/") || strings.HasPrefix(p, "b/") {
 		p = p[2:]
 	}
 	if p == "" {
 		return "", errors.New("empty path in diff header")
 	}
-	if strings.HasPrefix(p, "/") || strings.HasPrefix(p, "\\") || (len(p) >= 2 && p[1] == ':') {
+	if strings.HasPrefix(p, "/") || (len(p) >= 2 && p[1] == ':') {
 		return "", fmt.Errorf("absolute path forbidden in diff: %q", raw)
 	}
-	slashed := strings.ReplaceAll(p, "\\", "/")
-	for _, seg := range strings.Split(slashed, "/") {
+	for _, seg := range strings.Split(p, "/") {
 		if seg == ".." {
 			return "", fmt.Errorf("path traversal forbidden in diff: %q", raw)
 		}
 	}
-	cleaned := filepath.ToSlash(filepath.Clean(slashed))
+	cleaned := filepath.ToSlash(filepath.Clean(p))
 	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
 		return "", fmt.Errorf("invalid diff path: %q", raw)
 	}
@@ -196,22 +227,60 @@ func ValidateTestCommand(argv []string) error {
 	if len(argv) == 0 {
 		return errors.New("test command is empty")
 	}
-	bin := strings.ToLower(filepath.Base(strings.TrimSpace(argv[0])))
+	rawBin := strings.TrimSpace(argv[0])
+	// Require a bare executable name (resolved only via trusted PATH) so
+	// path-qualified untrusted binaries like "./go" or "/tmp/go" cannot bypass
+	// the runner allowlist.
+	if rawBin == "" || strings.ContainsAny(rawBin, `/\`) {
+		return fmt.Errorf("test runner %q must be a bare allowlisted command name without path separators", argv[0])
+	}
+	bin := strings.ToLower(rawBin)
 	if !allowedTestRunners[bin] {
 		return fmt.Errorf("test runner %q is not in the allowlist", bin)
 	}
-	if bin == "python" || bin == "python3" {
+	switch bin {
+	case "python", "python3":
 		// Only allow `python -m pytest` or `python -m unittest` — never `-c`.
 		if len(argv) < 3 || argv[1] != "-m" || (argv[2] != "pytest" && argv[2] != "unittest") {
 			return errors.New("python test runner only permits `-m pytest` or `-m unittest`")
 		}
-	}
-	if bin == "go" && (len(argv) < 2 || (argv[1] != "test" && argv[1] != "vet" && argv[1] != "build")) {
-		return errors.New("go runner only permits `go test`, `go vet`, or `go build`")
-	}
-	if bin == "npm" || bin == "pnpm" || bin == "yarn" {
+	case "go":
+		if len(argv) < 2 || (argv[1] != "test" && argv[1] != "vet" && argv[1] != "build") {
+			return errors.New("go runner only permits `go test`, `go vet`, or `go build`")
+		}
+		for _, a := range argv[2:] {
+			la := strings.ToLower(strings.TrimSpace(a))
+			if la == "-exec" || strings.HasPrefix(la, "-exec=") ||
+				la == "-toolexec" || strings.HasPrefix(la, "-toolexec=") ||
+				la == "-overlay" || strings.HasPrefix(la, "-overlay=") ||
+				la == "-modfile" || strings.HasPrefix(la, "-modfile=") ||
+				la == "-c" && a == "-C" || strings.HasPrefix(a, "-C=") {
+				return fmt.Errorf("disallowed go runner flag %q", a)
+			}
+		}
+	case "npm", "pnpm", "yarn":
 		if err := validateJSPkgManagerCommand(bin, argv); err != nil {
 			return err
+		}
+	case "cargo":
+		if len(argv) < 2 || (argv[1] != "test" && argv[1] != "check") {
+			return errors.New("cargo runner only permits `cargo test` or `cargo check`")
+		}
+	case "mvn":
+		if len(argv) < 2 || (argv[1] != "test" && argv[1] != "verify" && argv[1] != "compile") {
+			return errors.New("mvn runner only permits `mvn test`, `mvn verify`, or `mvn compile`")
+		}
+	case "gradle":
+		if len(argv) < 2 || (argv[1] != "test" && argv[1] != "check") {
+			return errors.New("gradle runner only permits `gradle test` or `gradle check`")
+		}
+	case "dotnet":
+		if len(argv) < 2 || (argv[1] != "test" && argv[1] != "build") {
+			return errors.New("dotnet runner only permits `dotnet test` or `dotnet build`")
+		}
+	case "make":
+		if len(argv) != 2 || (argv[1] != "test" && argv[1] != "check") {
+			return errors.New("make runner only permits `make test` or `make check` without custom flags or targets")
 		}
 	}
 	for _, arg := range argv {
@@ -465,11 +534,25 @@ func resolveRepoDir(dir string) (string, error) {
 	return real, nil
 }
 
+// hardenedGitArgs prepends safety overrides so untrusted repository Git configs,
+// hooks, fsmonitor daemons, and LFS filters can never execute during analysis.
+func hardenedGitArgs(dir string, extra ...string) []string {
+	args := []string{
+		"-C", dir,
+		"-c", "core.hooksPath=/dev/null",
+		"-c", "core.fsmonitor=false",
+		"-c", "protocol.file.allow=never",
+		"-c", "filter.lfs.smudge=",
+		"-c", "filter.lfs.clean=",
+	}
+	return append(args, extra...)
+}
+
 func isGitRepo(ctx context.Context, dir string) bool {
 	if _, err := exec.LookPath("git"); err != nil {
 		return false
 	}
-	cmd := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "--is-inside-work-tree")
+	cmd := exec.CommandContext(ctx, "git", hardenedGitArgs(dir, "rev-parse", "--is-inside-work-tree")...)
 	cmd.Env = cleanPatchEnv()
 	out, err := cmd.Output()
 	return err == nil && strings.TrimSpace(string(out)) == "true"
@@ -483,12 +566,12 @@ func prepareIsolatedWorkspace(ctx context.Context, repoDir string) (workDir, mod
 
 	if isGitRepo(ctx, repoDir) {
 		wtDir := filepath.Join(tmpBase, "wt")
-		cmd := exec.CommandContext(ctx, "git", "-C", repoDir, "worktree", "add", "--detach", "--quiet", wtDir, "HEAD")
+		cmd := exec.CommandContext(ctx, "git", hardenedGitArgs(repoDir, "worktree", "add", "--detach", "--quiet", wtDir, "HEAD")...)
 		cmd.Env = cleanPatchEnv()
 		if out, werr := cmd.CombinedOutput(); werr == nil {
 			linkWorktreeDependencies(repoDir, wtDir)
 			cleanupFn := func() {
-				rm := exec.Command("git", "-C", repoDir, "worktree", "remove", "--force", wtDir)
+				rm := exec.Command("git", hardenedGitArgs(repoDir, "worktree", "remove", "--force", wtDir)...)
 				rm.Env = cleanPatchEnv()
 				_ = rm.Run()
 				_ = os.RemoveAll(tmpBase)
@@ -603,12 +686,12 @@ func copyFile(src, dst string, mode os.FileMode) error {
 
 func applyPatchInDir(ctx context.Context, workDir, diffPath string) (string, error) {
 	if gitBin, err := exec.LookPath("git"); err == nil {
-		check := exec.CommandContext(ctx, gitBin, "-C", workDir, "apply", "--check", "--unsafe-paths", diffPath)
+		check := exec.CommandContext(ctx, gitBin, hardenedGitArgs(workDir, "apply", "--check", diffPath)...)
 		check.Env = cleanPatchEnv()
 		if out, err := check.CombinedOutput(); err != nil {
 			return string(out), err
 		}
-		apply := exec.CommandContext(ctx, gitBin, "-C", workDir, "apply", "--unsafe-paths", "--whitespace=nowarn", diffPath)
+		apply := exec.CommandContext(ctx, gitBin, hardenedGitArgs(workDir, "apply", "--whitespace=nowarn", diffPath)...)
 		apply.Env = cleanPatchEnv()
 		out, err := apply.CombinedOutput()
 		return string(out), err
@@ -624,7 +707,7 @@ func applyPatchInDir(ctx context.Context, workDir, diffPath string) (string, err
 
 func cleanPatchEnv() []string {
 	raw := os.Environ()
-	env := make([]string, 0, len(raw))
+	env := make([]string, 0, len(raw)+2)
 	for _, kv := range raw {
 		i := strings.IndexByte(kv, '=')
 		if i > 0 && policy.IsSecretEnvName(kv[:i]) {
@@ -632,6 +715,7 @@ func cleanPatchEnv() []string {
 		}
 		env = append(env, kv)
 	}
+	env = append(env, "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1")
 	return env
 }
 

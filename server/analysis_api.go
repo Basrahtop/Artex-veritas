@@ -1249,6 +1249,10 @@ func (s *Server) analysisRunWitness(w http.ResponseWriter, r *http.Request) {
 	if pg == nil {
 		return
 	}
+	if !witnessExecAllowed() {
+		writeErr(w, http.StatusForbidden, "witness code execution is disabled by default; set ARTEX_ALLOW_WITNESS_EXEC=true inside a sandboxed deployment to enable")
+		return
+	}
 	var req struct {
 		SASTIssueID    *int64   `json:"sast_issue_id"`
 		RepoDir        string   `json:"repo_dir"`
@@ -1264,8 +1268,13 @@ func (s *Server) analysisRunWitness(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad json: "+err.Error())
 		return
 	}
+	resolvedRepo := s.resolveAnalysisPath(req.RepoDir)
+	if resolvedRepo == "" {
+		writeErr(w, 400, "repo_dir is outside the configured workspace jail")
+		return
+	}
 	res, err := witness.RunWitness(r.Context(), witness.WitnessRequest{
-		RepoDir:        s.resolveAnalysisPath(req.RepoDir),
+		RepoDir:        resolvedRepo,
 		FindingRef:     req.FindingRef,
 		FindingTitle:   req.FindingTitle,
 		TargetFilePath: req.TargetFilePath,
@@ -1284,8 +1293,10 @@ func (s *Server) analysisRunWitness(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	// Automatically sync linked SAST issue triage when witness proves a finding or dismisses a false positive.
-	if req.SASTIssueID != nil && *req.SASTIssueID > 0 {
+	// Automatically sync linked SAST issue triage only when the witness request
+	// explicitly names the target file and finding reference to prevent unbound
+	// triage mutations across unrelated issues.
+	if req.SASTIssueID != nil && *req.SASTIssueID > 0 && strings.TrimSpace(req.TargetFilePath) != "" && strings.TrimSpace(req.FindingRef) != "" {
 		switch res.Verdict {
 		case witness.VerdictConfirmed, witness.VerdictPatchIneffective:
 			_, _ = pg.UpdateSASTIssueTriage(*req.SASTIssueID, "confirmed", "Witness confirmed ("+res.WitnessSHA256[:12]+"): "+res.VerdictReason, actor, "")
