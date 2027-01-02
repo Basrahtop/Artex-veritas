@@ -47,11 +47,12 @@ const (
 type Verdict string
 
 const (
-	VerdictConfirmed          Verdict = "CONFIRMED"
-	VerdictDismissedMitigated Verdict = "DISMISSED_MITIGATED"
-	VerdictVerifiedFixed      Verdict = "VERIFIED_FIXED"
-	VerdictPatchIneffective   Verdict = "PATCH_INEFFECTIVE"
-	VerdictNeedsReview        Verdict = "NEEDS_REVIEW"
+	VerdictConfirmed            Verdict = "CONFIRMED"
+	VerdictDismissedMitigated   Verdict = "DISMISSED_MITIGATED"
+	VerdictVerifiedFixed        Verdict = "VERIFIED_FIXED"
+	VerdictPatchIneffective     Verdict = "PATCH_INEFFECTIVE"
+	VerdictUnverifiableNeedsEnv Verdict = "UNVERIFIABLE_NEEDS_ENV"
+	VerdictNeedsReview          Verdict = "NEEDS_REVIEW"
 )
 
 // WitnessRequest defines a safe, repository-scoped defensive witness verification.
@@ -69,38 +70,39 @@ type WitnessRequest struct {
 
 // WitnessResult is the tamper-evident verification artifact produced by RunWitness.
 type WitnessResult struct {
-	FindingRef        string   `json:"finding_ref,omitempty"`
-	FindingTitle      string   `json:"finding_title,omitempty"`
-	TargetFilePath    string   `json:"target_file_path,omitempty"`
-	TestFilePath      string   `json:"test_file_path"`
-	TestCodeSHA256    string   `json:"test_code_sha256"`
-	Ecosystem         string   `json:"ecosystem"`
-	TestCommand       []string `json:"test_command"`
-	WorkspaceMode     string   `json:"workspace_mode"`
-	GitCommitSHA      string   `json:"git_commit_sha,omitempty"`
-	Verdict           Verdict  `json:"verdict"`
-	VerdictReason     string   `json:"verdict_reason"`
-	BaseRan           bool     `json:"base_ran"`
-	BasePassed        bool     `json:"base_passed"`
-	BaseHarnessError  bool     `json:"base_harness_error"`
-	BaseOutput        string   `json:"base_output,omitempty"`
-	PatchAttempted    bool     `json:"patch_attempted"`
-	PatchApplied      bool     `json:"patch_applied"`
-	PatchedPassed     bool     `json:"patched_passed"`
-	PatchedOutput     string   `json:"patched_output,omitempty"`
-	DurationMs        int64    `json:"duration_ms"`
-	WitnessSHA256     string   `json:"witness_sha256"`
+	FindingRef       string   `json:"finding_ref,omitempty"`
+	FindingTitle     string   `json:"finding_title,omitempty"`
+	TargetFilePath   string   `json:"target_file_path,omitempty"`
+	TestFilePath     string   `json:"test_file_path"`
+	TestCodeSHA256   string   `json:"test_code_sha256"`
+	Ecosystem        string   `json:"ecosystem"`
+	TestCommand      []string `json:"test_command"`
+	WorkspaceMode    string   `json:"workspace_mode"`
+	GitCommitSHA     string   `json:"git_commit_sha,omitempty"`
+	Verdict          Verdict  `json:"verdict"`
+	VerdictReason    string   `json:"verdict_reason"`
+	BaseRan          bool     `json:"base_ran"`
+	BasePassed       bool     `json:"base_passed"`
+	BaseHarnessError bool     `json:"base_harness_error"`
+	BaseOutput       string   `json:"base_output,omitempty"`
+	PatchAttempted   bool     `json:"patch_attempted"`
+	PatchApplied     bool     `json:"patch_applied"`
+	PatchedPassed    bool     `json:"patched_passed"`
+	PatchedOutput    string   `json:"patched_output,omitempty"`
+	DurationMs       int64    `json:"duration_ms"`
+	WitnessSHA256    string   `json:"witness_sha256"`
 }
 
 // WitnessSummary aggregates deterministic witness outcomes across an audit.
 type WitnessSummary struct {
-	TotalEvaluated      int     `json:"total_evaluated"`
-	ConfirmedCount      int     `json:"confirmed_count"`
-	VerifiedFixedCount  int     `json:"verified_fixed_count"`
-	PatchIneffective    int     `json:"patch_ineffective_count"`
-	DismissedCount      int     `json:"dismissed_count"`
-	NeedsReviewCount    int     `json:"needs_review_count"`
-	TruePositiveRatePct float64 `json:"true_positive_rate_pct"`
+	TotalEvaluated            int     `json:"total_evaluated"`
+	ConfirmedCount            int     `json:"confirmed_count"`
+	VerifiedFixedCount        int     `json:"verified_fixed_count"`
+	PatchIneffective          int     `json:"patch_ineffective_count"`
+	DismissedCount            int     `json:"dismissed_count"`
+	UnverifiableNeedsEnvCount int     `json:"unverifiable_needs_env_count"`
+	NeedsReviewCount          int     `json:"needs_review_count"`
+	TruePositiveRatePct       float64 `json:"true_positive_rate_pct"`
 }
 
 // SummarizeWitnessResults computes true-positive and false-positive dismissal
@@ -118,6 +120,8 @@ func SummarizeWitnessResults(results []WitnessResult) WitnessSummary {
 			s.PatchIneffective++
 		case VerdictDismissedMitigated:
 			s.DismissedCount++
+		case VerdictUnverifiableNeedsEnv:
+			s.UnverifiableNeedsEnvCount++
 		default:
 			s.NeedsReviewCount++
 		}
