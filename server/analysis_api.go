@@ -79,6 +79,9 @@ func (s *Server) registerAnalysisRoutes(mux *http.ServeMux) {
 	// Safe Defensive Witness Test Verification (Red -> Green False-Positive Filter)
 	mux.HandleFunc("GET /api/v1/security/analysis/witness", s.analysisListWitnessRuns)
 	mux.HandleFunc("POST /api/v1/security/analysis/witness/run", s.analysisRunWitness)
+
+	// Native End-to-End Repository Audit Orchestrator
+	s.registerOrchestrationRoutes(mux)
 }
 
 func (s *Server) auditAnalysisEvent(r *http.Request, module, action string, attrs map[string]any) {

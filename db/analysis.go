@@ -1637,4 +1637,212 @@ LIMIT $2`, DefaultTenant, limit)
 	return out, rows.Err()
 }
 
+// ---- U.9 End-to-End Audit Orchestration Run Persistence ----
+
+type OrchestrationRunRecord struct {
+	ID                 int64           `json:"id"`
+	RunID              string          `json:"run_id"`
+	ProjectName        string          `json:"project_name"`
+	RepoSource         string          `json:"repo_source"`
+	SourceType         string          `json:"source_type"`
+	RepoDir            string          `json:"repo_dir,omitempty"`
+	GitRef             string          `json:"git_ref,omitempty"`
+	CommitSHA          string          `json:"commit_sha,omitempty"`
+	Mode               string          `json:"mode"`
+	TrialCount         int             `json:"trial_count"`
+	WitnessAll         bool            `json:"witness_all"`
+	Models             []string        `json:"models"`
+	Status             string          `json:"status"`
+	ErrorText          string          `json:"error_text,omitempty"`
+	CheckpointDir      string          `json:"checkpoint_dir,omitempty"`
+	ProgressJSON       json.RawMessage `json:"progress_json"`
+	ConsensusJSON      json.RawMessage `json:"consensus_json"`
+	WitnessSummaryJSON json.RawMessage `json:"witness_summary_json"`
+	PostureJSON        json.RawMessage `json:"posture_json"`
+	ProofSHA256        string          `json:"proof_sha256,omitempty"`
+	TotalCostUSD       float64         `json:"total_cost_usd"`
+	CreatedBy          string          `json:"created_by"`
+	CreatedAt          time.Time       `json:"created_at"`
+	UpdatedAt          time.Time       `json:"updated_at"`
+	CompletedAt        *time.Time      `json:"completed_at,omitempty"`
+}
+
+func (d *DB) CreateOrchestrationRun(rec *OrchestrationRunRecord) (*OrchestrationRunRecord, error) {
+	if rec == nil || strings.TrimSpace(rec.RunID) == "" || strings.TrimSpace(rec.RepoSource) == "" {
+		return nil, errors.New("run_id and repo_source are required")
+	}
+	mode := rec.Mode
+	if mode != "benchmark" {
+		mode = "incremental"
+	}
+	trials := rec.TrialCount
+	if trials < 1 {
+		trials = 1
+	}
+	if trials > 3 {
+		trials = 3
+	}
+	srcType := rec.SourceType
+	if srcType != "git" {
+		srcType = "local"
+	}
+	status := rec.Status
+	if status == "" {
+		status = "queued"
+	}
+	modelsJSON, _ := json.Marshal(nonNilStrings(rec.Models))
+	progressJSON := defaultJSONObj(rec.ProgressJSON)
+	consensusJSON := defaultJSONObj(rec.ConsensusJSON)
+	witnessJSON := defaultJSONObj(rec.WitnessSummaryJSON)
+	postureJSON := defaultJSONObj(rec.PostureJSON)
+
+	err := d.QueryRow(`
+INSERT INTO audit_orchestration_runs(
+  tenant_id, run_id, project_name, repo_source, source_type, repo_dir, git_ref,
+  commit_sha, mode, trial_count, witness_all, models_json, status, error_text,
+  checkpoint_dir, progress_json, consensus_json, witness_summary_json, posture_json,
+  proof_sha256, total_cost_usd, created_by
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
+RETURNING id, created_at, updated_at`,
+		DefaultTenant, rec.RunID, rec.ProjectName, rec.RepoSource, srcType, rec.RepoDir, rec.GitRef,
+		rec.CommitSHA, mode, trials, rec.WitnessAll, modelsJSON, status, rec.ErrorText,
+		rec.CheckpointDir, progressJSON, consensusJSON, witnessJSON, postureJSON,
+		rec.ProofSHA256, rec.TotalCostUSD, rec.CreatedBy,
+	).Scan(&rec.ID, &rec.CreatedAt, &rec.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	rec.Mode = mode
+	rec.TrialCount = trials
+	rec.SourceType = srcType
+	rec.Status = status
+	rec.ProgressJSON = progressJSON
+	rec.ConsensusJSON = consensusJSON
+	rec.WitnessSummaryJSON = witnessJSON
+	rec.PostureJSON = postureJSON
+	return rec, nil
+}
+
+func (d *DB) UpdateOrchestrationRun(rec *OrchestrationRunRecord) error {
+	if rec == nil || strings.TrimSpace(rec.RunID) == "" {
+		return errors.New("run_id is required")
+	}
+	_, err := d.Exec(`
+UPDATE audit_orchestration_runs
+SET project_name = $3,
+    repo_dir = $4,
+    commit_sha = $5,
+    status = $6,
+    error_text = $7,
+    progress_json = $8,
+    consensus_json = $9,
+    witness_summary_json = $10,
+    posture_json = $11,
+    proof_sha256 = $12,
+    total_cost_usd = $13,
+    completed_at = $14
+WHERE tenant_id = $1 AND run_id = $2`,
+		DefaultTenant, rec.RunID, rec.ProjectName, rec.RepoDir, rec.CommitSHA,
+		rec.Status, rec.ErrorText,
+		defaultJSONObj(rec.ProgressJSON),
+		defaultJSONObj(rec.ConsensusJSON),
+		defaultJSONObj(rec.WitnessSummaryJSON),
+		defaultJSONObj(rec.PostureJSON),
+		rec.ProofSHA256, rec.TotalCostUSD, rec.CompletedAt,
+	)
+	return err
+}
+
+func (d *DB) GetOrchestrationRun(runID string) (*OrchestrationRunRecord, error) {
+	var r OrchestrationRunRecord
+	var modelsRaw, progRaw, consRaw, witRaw, posRaw []byte
+	var completed sql.NullTime
+	err := d.QueryRow(`
+SELECT id, run_id, project_name, repo_source, source_type, repo_dir, git_ref,
+       commit_sha, mode, trial_count, witness_all, models_json, status, error_text,
+       checkpoint_dir, progress_json, consensus_json, witness_summary_json, posture_json,
+       proof_sha256, total_cost_usd, created_by, created_at, updated_at, completed_at
+FROM audit_orchestration_runs
+WHERE tenant_id = $1 AND run_id = $2`, DefaultTenant, strings.TrimSpace(runID)).Scan(
+		&r.ID, &r.RunID, &r.ProjectName, &r.RepoSource, &r.SourceType, &r.RepoDir, &r.GitRef,
+		&r.CommitSHA, &r.Mode, &r.TrialCount, &r.WitnessAll, &modelsRaw, &r.Status, &r.ErrorText,
+		&r.CheckpointDir, &progRaw, &consRaw, &witRaw, &posRaw,
+		&r.ProofSHA256, &r.TotalCostUSD, &r.CreatedBy, &r.CreatedAt, &r.UpdatedAt, &completed,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrAnalysisNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	_ = json.Unmarshal(modelsRaw, &r.Models)
+	if r.Models == nil {
+		r.Models = []string{}
+	}
+	r.ProgressJSON = defaultJSONObj(progRaw)
+	r.ConsensusJSON = defaultJSONObj(consRaw)
+	r.WitnessSummaryJSON = defaultJSONObj(witRaw)
+	r.PostureJSON = defaultJSONObj(posRaw)
+	if completed.Valid {
+		t := completed.Time
+		r.CompletedAt = &t
+	}
+	return &r, nil
+}
+
+func (d *DB) ListOrchestrationRuns(limit int) ([]OrchestrationRunRecord, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 30
+	}
+	rows, err := d.Query(`
+SELECT id, run_id, project_name, repo_source, source_type, repo_dir, git_ref,
+       commit_sha, mode, trial_count, witness_all, models_json, status, error_text,
+       checkpoint_dir, progress_json, consensus_json, witness_summary_json, posture_json,
+       proof_sha256, total_cost_usd, created_by, created_at, updated_at, completed_at
+FROM audit_orchestration_runs
+WHERE tenant_id = $1
+ORDER BY id DESC
+LIMIT $2`, DefaultTenant, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []OrchestrationRunRecord{}
+	for rows.Next() {
+		var r OrchestrationRunRecord
+		var modelsRaw, progRaw, consRaw, witRaw, posRaw []byte
+		var completed sql.NullTime
+		if err := rows.Scan(
+			&r.ID, &r.RunID, &r.ProjectName, &r.RepoSource, &r.SourceType, &r.RepoDir, &r.GitRef,
+			&r.CommitSHA, &r.Mode, &r.TrialCount, &r.WitnessAll, &modelsRaw, &r.Status, &r.ErrorText,
+			&r.CheckpointDir, &progRaw, &consRaw, &witRaw, &posRaw,
+			&r.ProofSHA256, &r.TotalCostUSD, &r.CreatedBy, &r.CreatedAt, &r.UpdatedAt, &completed,
+		); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal(modelsRaw, &r.Models)
+		if r.Models == nil {
+			r.Models = []string{}
+		}
+		r.ProgressJSON = defaultJSONObj(progRaw)
+		r.ConsensusJSON = defaultJSONObj(consRaw)
+		r.WitnessSummaryJSON = defaultJSONObj(witRaw)
+		r.PostureJSON = defaultJSONObj(posRaw)
+		if completed.Valid {
+			t := completed.Time
+			r.CompletedAt = &t
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func defaultJSONObj(raw json.RawMessage) json.RawMessage {
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return json.RawMessage(`{}`)
+	}
+	return raw
+}
+
+
 

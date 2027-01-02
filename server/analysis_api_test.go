@@ -115,8 +115,8 @@ func TestAnalysisAnalyzerProbeAndSliceEndpoint(t *testing.T) {
 func TestAnalysisHostToolsRegistered(t *testing.T) {
 	srv := &Server{}
 	tools := srv.analysisTools()
-	if len(tools) != 22 {
-		t.Fatalf("expected 22 analysis host tools, got %d", len(tools))
+	if len(tools) != 23 {
+		t.Fatalf("expected 23 analysis host tools, got %d", len(tools))
 	}
 	binds := analysisToolBindings()
 	for _, tool := range tools {

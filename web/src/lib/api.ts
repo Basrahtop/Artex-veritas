@@ -101,6 +101,7 @@ import type {
   ExecutionProofRecord,
   IntelChunk,
   IntelCitationAudit,
+  OrchestrationRunRecord,
   WitnessRunRecord,
   WitnessSummary,
   IntelDocument,
@@ -1675,4 +1676,23 @@ export const api = {
     test_code: string;
     unified_diff?: string;
   }) => post<WitnessRunRecord>("/v1/security/analysis/witness/run", body),
+  analysisOrchestrationRuns: (limit = 20) =>
+    get<{ runs: OrchestrationRunRecord[] }>(`/v1/security/analysis/orchestrate?limit=${limit}`).then((r) =>
+      arr(r.runs),
+    ),
+  analysisGetOrchestrationRun: (runId: string) =>
+    get<OrchestrationRunRecord>(`/v1/security/analysis/orchestrate/${encodeURIComponent(runId)}`),
+  analysisStartOrchestration: (body: {
+    project_name?: string;
+    repo_url?: string;
+    repo_dir?: string;
+    git_ref?: string;
+    models: string[];
+    mode: "incremental" | "benchmark";
+    trials?: number;
+    witness_all: boolean;
+    witness_model?: string;
+  }) => post<OrchestrationRunRecord>("/v1/security/analysis/orchestrate", body),
+  analysisResumeOrchestration: (runId: string) =>
+    post<OrchestrationRunRecord>(`/v1/security/analysis/orchestrate/${encodeURIComponent(runId)}/resume`, {}),
 };

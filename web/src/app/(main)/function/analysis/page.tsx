@@ -46,6 +46,7 @@ import type {
   IntelDocument,
   IntelTimeline,
   IntelTimelineEvent,
+  OrchestrationRunRecord,
   PatchCandidate,
   PatchRun,
   SASTAnalyzerInfo,
@@ -57,6 +58,16 @@ import type {
   WitnessRunRecord,
   WitnessSummary,
 } from "@/lib/types";
+
+const ORCHESTRATION_MODEL_OPTIONS = [
+  { id: "gemini-helium", label: "Gemini Helium (High)" },
+  { id: "gemini-4-neon", label: "Gemini 4 Neon (Medium)" },
+  { id: "deepseek-flash", label: "DeepSeek-V4.1-Flash (High)" },
+  { id: "deepseek-v4-pro", label: "DeepSeek-V4-Pro (High)" },
+  { id: "anthropic/claude-sonnet-5.6", label: "Claude Sonnet 5.6 (OpenRouter)" },
+  { id: "anthropic/claude-opus-5.6", label: "Claude Opus 5.6 (OpenRouter)" },
+  { id: "openai/gpt-6.2-sol", label: "GPT-6.2 Sol (OpenRouter)" },
+];
 
 const SEV_STYLE: Record<string, string> = {
   critical: "bg-red-500/15 text-red-600 dark:text-red-400",
@@ -197,10 +208,22 @@ export default function AppSecAnalysisPage() {
   const [witnessDiff, setWitnessDiff] = React.useState("");
   const [witnessBusy, setWitnessBusy] = React.useState(false);
 
+  // Full Repo Orchestrator state
+  const [orchRuns, setOrchRuns] = React.useState<OrchestrationRunRecord[]>([]);
+  const [selectedOrchRun, setSelectedOrchRun] = React.useState<OrchestrationRunRecord | null>(null);
+  const [orchSource, setOrchSource] = React.useState("");
+  const [orchGitRef, setOrchGitRef] = React.useState("");
+  const [orchProject, setOrchProject] = React.useState("");
+  const [orchModels, setOrchModels] = React.useState<string[]>(["deepseek-flash", "gemini-helium"]);
+  const [orchMode, setOrchMode] = React.useState<"incremental" | "benchmark">("incremental");
+  const [orchTrials, setOrchTrials] = React.useState("1");
+  const [orchWitnessAll, setOrchWitnessAll] = React.useState(true);
+  const [orchBusy, setOrchBusy] = React.useState(false);
+
   const loadAll = React.useCallback(async () => {
     setLoading(true);
     try {
-      const [an, sc, is, bin, pt, dc, tl, src, pos, sb, prf, cSt, bAg, wRes] = await Promise.all([
+      const [an, sc, is, bin, pt, dc, tl, src, pos, sb, prf, cSt, bAg, wRes, oRuns] = await Promise.all([
         api.analysisAnalyzers().catch(() => []),
         api.analysisSASTScans().catch(() => []),
         api.analysisSASTIssues({ limit: 100 }).catch(() => []),
@@ -215,6 +238,7 @@ export default function AppSecAnalysisPage() {
         api.analysisCacheStats().catch(() => null),
         api.analysisBenchmarks().catch(() => null),
         api.analysisWitnessRuns().catch(() => null),
+        api.analysisOrchestrationRuns(20).catch(() => []),
       ]);
       setAnalyzers(an);
       setScans(sc);
@@ -235,6 +259,14 @@ export default function AppSecAnalysisPage() {
         setWitnessRuns(wRes.runs ?? []);
         setWitnessSummary(wRes.summary);
       }
+      setOrchRuns(oRuns);
+      setSelectedOrchRun((prev) => {
+        if (prev) {
+          const updated = oRuns.find((r) => r.run_id === prev.run_id);
+          if (updated) return updated;
+        }
+        return oRuns.length > 0 ? oRuns[0] : null;
+      });
     } finally {
       setLoading(false);
     }
@@ -630,6 +662,57 @@ export default function AppSecAnalysisPage() {
     }
   }
 
+  function toggleOrchModel(modelId: string) {
+    setOrchModels((prev) => (prev.includes(modelId) ? prev.filter((m) => m !== modelId) : [...prev, modelId]));
+  }
+
+  async function handleStartOrchestration() {
+    const src = orchSource.trim();
+    if (!src) {
+      toast.error("Enter a Git repository URL (https:// or ssh://) or local workspace path");
+      return;
+    }
+    if (orchModels.length === 0) {
+      toast.error("Select at least one auditing model");
+      return;
+    }
+    setOrchBusy(true);
+    try {
+      const isRemote = /^(https?|ssh|git):\/\//i.test(src);
+      const rec = await api.analysisStartOrchestration({
+        project_name: orchProject.trim() || undefined,
+        repo_url: isRemote ? src : undefined,
+        repo_dir: isRemote ? undefined : src,
+        git_ref: orchGitRef.trim() || undefined,
+        models: orchModels,
+        mode: orchMode,
+        trials: orchMode === "benchmark" ? Number(orchTrials) || 1 : 1,
+        witness_all: orchWitnessAll,
+      });
+      setSelectedOrchRun(rec);
+      toast.success(`Started end-to-end audit ${rec.run_id} (${rec.models.length} model(s), ${rec.mode} mode)`);
+      await loadAll();
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setOrchBusy(false);
+    }
+  }
+
+  async function handleResumeOrchestration(runId: string) {
+    setOrchBusy(true);
+    try {
+      const rec = await api.analysisResumeOrchestration(runId);
+      setSelectedOrchRun(rec);
+      toast.success(`Resumed audit ${rec.run_id} from saved shard/witness checkpoints`);
+      await loadAll();
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setOrchBusy(false);
+    }
+  }
+
   const latestProof = proofs[0] ?? null;
   const filteredIssues = sevFilter === "all" ? issues : issues.filter((i) => i.severity === sevFilter);
 
@@ -649,7 +732,10 @@ export default function AppSecAnalysisPage() {
       </div>
 
       <Tabs value={tab} onValueChange={setTab} className="w-full">
-        <TabsList className="grid w-full grid-cols-5">
+        <TabsList className="grid w-full grid-cols-6">
+          <TabsTrigger value="orchestrate" className="gap-1.5">
+            <PlayIcon className="size-4" /> Full Repo Audit ({orchRuns.length})
+          </TabsTrigger>
           <TabsTrigger value="sast" className="gap-1.5">
             <FileCode2Icon className="size-4" /> {t("tabs.sast")} ({issues.length})
           </TabsTrigger>
@@ -666,6 +752,353 @@ export default function AppSecAnalysisPage() {
             <ClipboardCheckIcon className="size-4" /> {t("tabs.compliance")}
           </TabsTrigger>
         </TabsList>
+
+        {/* 0. Connect Repository & Run Full Audit (Native End-to-End Orchestrator) */}
+        <TabsContent value="orchestrate" className="mt-4 space-y-4">
+          <Card>
+            <CardHeader className="pb-3">
+              <CardTitle className="flex items-center gap-2 text-base">
+                <ShieldCheckIcon className="size-4 text-primary" />
+                Connect Repository &amp; Run Full Audit
+              </CardTitle>
+              <CardDescription>
+                Connect any local workspace directory or remote HTTPS/SSH Git repository to audit 100% of non-test
+                source files with incremental caching, deterministic cross-model clustering, automated 100%-finding
+                defensive witness verification, and a tamper-evident Execution Proof.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <div className="grid gap-3 md:grid-cols-3">
+                <div className="space-y-1.5 md:col-span-2">
+                  <Label htmlFor="orch-source">Git Repository URL or Local Workspace Path</Label>
+                  <Input
+                    id="orch-source"
+                    placeholder="https://github.com/owner/repo or relative workspace path"
+                    value={orchSource}
+                    onChange={(e) => setOrchSource(e.target.value)}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="orch-ref">Branch / Tag / Commit SHA (optional)</Label>
+                  <Input
+                    id="orch-ref"
+                    placeholder="main"
+                    value={orchGitRef}
+                    onChange={(e) => setOrchGitRef(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <div className="grid gap-3 md:grid-cols-3">
+                <div className="space-y-1.5">
+                  <Label htmlFor="orch-project">Project Label (optional)</Label>
+                  <Input
+                    id="orch-project"
+                    placeholder="Auto-detected from repo"
+                    value={orchProject}
+                    onChange={(e) => setOrchProject(e.target.value)}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label>Audit Cache Mode</Label>
+                  <Select value={orchMode} onValueChange={(v) => setOrchMode(v as "incremental" | "benchmark")}>
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="incremental">Incremental Cache (0 calls on unchanged files)</SelectItem>
+                      <SelectItem value="benchmark">Multi-Trial Benchmark (isolated 1-3 trials)</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className="space-y-1.5">
+                  <Label>Benchmark Trials (max 3)</Label>
+                  <Select value={orchTrials} onValueChange={setOrchTrials} disabled={orchMode !== "benchmark"}>
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="1">1 Trial</SelectItem>
+                      <SelectItem value="2">2 Trials</SelectItem>
+                      <SelectItem value="3">3 Trials (Mean +/- StdDev)</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <Label>Select Auditing Models ({orchModels.length} selected)</Label>
+                <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                  {ORCHESTRATION_MODEL_OPTIONS.map((opt) => {
+                    const checked = orchModels.includes(opt.id);
+                    return (
+                      <label
+                        key={opt.id}
+                        className={`flex cursor-pointer items-center gap-2 rounded-md border px-3 py-2 text-xs transition ${
+                          checked ? "border-primary bg-primary/5 font-medium" : "border-border hover:bg-muted/50"
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleOrchModel(opt.id)}
+                          className="accent-primary"
+                        />
+                        <span>{opt.label}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t pt-3">
+                <label className="flex cursor-pointer items-center gap-2 text-xs">
+                  <input
+                    type="checkbox"
+                    checked={orchWitnessAll}
+                    onChange={(e) => setOrchWitnessAll(e.target.checked)}
+                    className="accent-primary"
+                  />
+                  <span className="font-medium">Witness 100% of Findings</span>
+                  <span className="text-muted-foreground">
+                    (Runs isolated defensive Red-&gt;Green verification across every unique cluster)
+                  </span>
+                </label>
+                <Button onClick={() => void handleStartOrchestration()} disabled={orchBusy}>
+                  <PlayIcon className="size-4" />
+                  {orchBusy ? "Launching..." : "Run Full Repository Audit"}
+                </Button>
+              </div>
+            </CardContent>
+          </Card>
+
+          {selectedOrchRun && (
+            <div className="grid gap-4 lg:grid-cols-2">
+              <Card>
+                <CardHeader className="pb-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <CardTitle className="font-mono text-sm">{selectedOrchRun.run_id}</CardTitle>
+                    <div className="flex items-center gap-2">
+                      <Pill
+                        text={selectedOrchRun.status.toUpperCase()}
+                        cls={
+                          selectedOrchRun.status === "completed"
+                            ? GRADE_STYLE.A
+                            : selectedOrchRun.status === "failed"
+                              ? GRADE_STYLE.F
+                              : GRADE_STYLE.B
+                        }
+                      />
+                      {selectedOrchRun.status === "failed" && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => void handleResumeOrchestration(selectedOrchRun.run_id)}
+                          disabled={orchBusy}
+                        >
+                          Resume from Checkpoint
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                  <CardDescription className="truncate font-mono text-xs">
+                    {selectedOrchRun.repo_source} ({selectedOrchRun.mode}, {selectedOrchRun.models.length} model(s))
+                  </CardDescription>
+                </CardHeader>
+                <CardContent className="space-y-3 text-xs">
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between">
+                      <span className="font-medium capitalize">
+                        Stage: {selectedOrchRun.progress_json?.stage ?? selectedOrchRun.status}
+                      </span>
+                      <span className="font-mono">{selectedOrchRun.progress_json?.percent ?? 0}%</span>
+                    </div>
+                    <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
+                      <div
+                        className="h-full bg-primary transition-all"
+                        style={{ width: `${Math.min(100, Math.max(0, selectedOrchRun.progress_json?.percent ?? 0))}%` }}
+                      />
+                    </div>
+                    {selectedOrchRun.progress_json?.message && (
+                      <p className="text-muted-foreground">{selectedOrchRun.progress_json.message}</p>
+                    )}
+                    {selectedOrchRun.error_text && (
+                      <p className="text-red-500">{selectedOrchRun.error_text}</p>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-3 gap-2 rounded-md border p-2.5">
+                    <div>
+                      <div className="text-muted-foreground">Total Cost</div>
+                      <div className="font-mono font-semibold">${selectedOrchRun.total_cost_usd.toFixed(4)}</div>
+                    </div>
+                    <div>
+                      <div className="text-muted-foreground">Unique Clusters</div>
+                      <div className="font-mono font-semibold">
+                        {selectedOrchRun.consensus_json?.total_unique ?? 0}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-muted-foreground">Proof SHA-256</div>
+                      <div className="truncate font-mono">
+                        {selectedOrchRun.proof_sha256 ? `${selectedOrchRun.proof_sha256.slice(0, 12)}...` : "Pending"}
+                      </div>
+                    </div>
+                  </div>
+                </CardContent>
+              </Card>
+
+              <Card>
+                <CardHeader className="pb-2">
+                  <CardTitle className="text-sm">100% Witness Verification Breakdown</CardTitle>
+                  <CardDescription className="text-xs">
+                    Deterministic verdicts across every deduplicated finding (zero silently skipped clusters)
+                  </CardDescription>
+                </CardHeader>
+                <CardContent className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-3">
+                  <div className="rounded border p-2">
+                    <div className="text-muted-foreground">Confirmed (TP)</div>
+                    <div className="font-mono font-semibold text-base text-red-500">
+                      {selectedOrchRun.witness_summary_json?.confirmed_count ?? 0}
+                    </div>
+                  </div>
+                  <div className="rounded border p-2">
+                    <div className="text-muted-foreground">Dismissed (FP)</div>
+                    <div className="font-mono font-semibold text-base text-emerald-500">
+                      {selectedOrchRun.witness_summary_json?.dismissed_count ?? 0}
+                    </div>
+                  </div>
+                  <div className="rounded border p-2">
+                    <div className="text-muted-foreground">Verified Fixed</div>
+                    <div className="font-mono font-semibold text-base text-sky-500">
+                      {selectedOrchRun.witness_summary_json?.verified_fixed_count ?? 0}
+                    </div>
+                  </div>
+                  <div className="rounded border p-2">
+                    <div className="text-muted-foreground">Needs Env</div>
+                    <div className="font-mono font-semibold text-base text-amber-500">
+                      {selectedOrchRun.witness_summary_json?.unverifiable_needs_env_count ?? 0}
+                    </div>
+                  </div>
+                  <div className="rounded border p-2">
+                    <div className="text-muted-foreground">Needs Review</div>
+                    <div className="font-mono font-semibold text-base">
+                      {selectedOrchRun.witness_summary_json?.needs_review_count ?? 0}
+                    </div>
+                  </div>
+                  <div className="rounded border p-2">
+                    <div className="text-muted-foreground">Decided TP %</div>
+                    <div className="font-mono font-semibold text-base">
+                      {(selectedOrchRun.witness_summary_json?.true_positive_rate_pct ?? 0).toFixed(1)}%
+                    </div>
+                  </div>
+                </CardContent>
+              </Card>
+            </div>
+          )}
+
+          {selectedOrchRun?.consensus_json?.full_repo_metrics &&
+            selectedOrchRun.consensus_json.full_repo_metrics.length > 0 && (
+              <Card>
+                <CardHeader className="pb-2">
+                  <CardTitle className="text-sm">Cross-Model Consensus Matrix</CardTitle>
+                  <CardDescription className="text-xs">
+                    Full-repo recall alongside apples-to-apples non-filtered shard overlap recall and cost per cluster
+                  </CardDescription>
+                </CardHeader>
+                <CardContent>
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead>Model</TableHead>
+                        <TableHead>Caught</TableHead>
+                        <TableHead>Full Recall</TableHead>
+                        <TableHead>Overlap Recall</TableHead>
+                        <TableHead>Exclusive</TableHead>
+                        <TableHead>Cost (USD)</TableHead>
+                        <TableHead>Cost / Cluster</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {selectedOrchRun.consensus_json.full_repo_metrics.map((m) => {
+                        const overlap = selectedOrchRun.consensus_json?.overlap_shard_metrics?.find(
+                          (o) => o.model === m.model,
+                        );
+                        return (
+                          <TableRow key={m.model}>
+                            <TableCell className="font-mono text-xs">{m.model}</TableCell>
+                            <TableCell className="font-mono text-xs">{m.unique_caught}</TableCell>
+                            <TableCell className="font-mono text-xs">{m.recall_pct.toFixed(1)}%</TableCell>
+                            <TableCell className="font-mono text-xs">
+                              {(overlap?.recall_pct ?? m.recall_pct).toFixed(1)}%
+                            </TableCell>
+                            <TableCell className="font-mono text-xs">{m.exclusive_count}</TableCell>
+                            <TableCell className="font-mono text-xs">${m.total_cost_usd.toFixed(4)}</TableCell>
+                            <TableCell className="font-mono text-xs">
+                              ${m.cost_per_unique_cluster_usd.toFixed(5)}
+                            </TableCell>
+                          </TableRow>
+                        );
+                      })}
+                    </TableBody>
+                  </Table>
+                </CardContent>
+              </Card>
+            )}
+
+          {orchRuns.length > 0 && (
+            <Card>
+              <CardHeader className="pb-2">
+                <CardTitle className="text-sm">Recent Full-Repository Orchestration Runs</CardTitle>
+              </CardHeader>
+              <CardContent>
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>Run ID</TableHead>
+                      <TableHead>Repository</TableHead>
+                      <TableHead>Mode</TableHead>
+                      <TableHead>Status</TableHead>
+                      <TableHead>Cost</TableHead>
+                      <TableHead>Action</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {orchRuns.map((run) => (
+                      <TableRow key={run.run_id}>
+                        <TableCell className="font-mono text-xs">{run.run_id}</TableCell>
+                        <TableCell className="max-w-[260px] truncate font-mono text-xs">{run.repo_source}</TableCell>
+                        <TableCell className="text-xs">
+                          {run.mode} ({run.trial_count}x)
+                        </TableCell>
+                        <TableCell>
+                          <Pill
+                            text={run.status.toUpperCase()}
+                            cls={run.status === "completed" ? GRADE_STYLE.A : run.status === "failed" ? GRADE_STYLE.F : GRADE_STYLE.B}
+                          />
+                        </TableCell>
+                        <TableCell className="font-mono text-xs">${run.total_cost_usd.toFixed(4)}</TableCell>
+                        <TableCell className="space-x-2">
+                          <Button size="sm" variant="outline" onClick={() => setSelectedOrchRun(run)}>
+                            Inspect
+                          </Button>
+                          {run.status === "failed" && (
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              onClick={() => void handleResumeOrchestration(run.run_id)}
+                            >
+                              Resume
+                            </Button>
+                          )}
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </CardContent>
+            </Card>
+          )}
+        </TabsContent>
 
         {/* 1. SAST & CWE */}
         <TabsContent value="sast" className="mt-4 space-y-4">
