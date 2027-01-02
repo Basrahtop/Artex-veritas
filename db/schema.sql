@@ -2221,7 +2221,7 @@ CREATE TABLE IF NOT EXISTS audit_witness_runs (
     test_file_path   TEXT NOT NULL,
     ecosystem        TEXT NOT NULL DEFAULT '',
     git_commit_sha   TEXT NOT NULL DEFAULT '',
-    verdict          TEXT NOT NULL CHECK (verdict IN ('CONFIRMED','DISMISSED_MITIGATED','VERIFIED_FIXED','PATCH_INEFFECTIVE','NEEDS_REVIEW')),
+    verdict          TEXT NOT NULL CHECK (verdict IN ('CONFIRMED','DISMISSED_MITIGATED','VERIFIED_FIXED','PATCH_INEFFECTIVE','UNVERIFIABLE_NEEDS_ENV','NEEDS_REVIEW')),
     verdict_reason   TEXT NOT NULL DEFAULT '',
     base_passed      BOOLEAN NOT NULL DEFAULT false,
     patch_applied    BOOLEAN NOT NULL DEFAULT false,
@@ -2234,4 +2234,40 @@ CREATE TABLE IF NOT EXISTS audit_witness_runs (
 );
 CREATE INDEX IF NOT EXISTS idx_audit_witness_runs_tenant_time ON audit_witness_runs(tenant_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_witness_runs_verdict ON audit_witness_runs(tenant_id, verdict);
+
+-- U.9 Native End-to-End Audit Orchestration Runs (Intake -> Auto-Shard -> Dedup -> Witness -> Proof)
+CREATE TABLE IF NOT EXISTS audit_orchestration_runs (
+    id                   BIGSERIAL PRIMARY KEY,
+    tenant_id            TEXT NOT NULL DEFAULT 'default',
+    run_id               TEXT NOT NULL UNIQUE,
+    project_name         TEXT NOT NULL DEFAULT '',
+    repo_source          TEXT NOT NULL,
+    source_type          TEXT NOT NULL DEFAULT 'local' CHECK (source_type IN ('local','git')),
+    repo_dir             TEXT NOT NULL DEFAULT '',
+    git_ref              TEXT NOT NULL DEFAULT '',
+    commit_sha           TEXT NOT NULL DEFAULT '',
+    mode                 TEXT NOT NULL DEFAULT 'incremental' CHECK (mode IN ('incremental','benchmark')),
+    trial_count          INTEGER NOT NULL DEFAULT 1 CHECK (trial_count BETWEEN 1 AND 3),
+    witness_all          BOOLEAN NOT NULL DEFAULT true,
+    models_json          JSONB NOT NULL DEFAULT '[]'::jsonb,
+    status               TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued','running','completed','failed')),
+    error_text           TEXT NOT NULL DEFAULT '',
+    checkpoint_dir       TEXT NOT NULL DEFAULT '',
+    progress_json        JSONB NOT NULL DEFAULT '{}'::jsonb,
+    consensus_json       JSONB NOT NULL DEFAULT '{}'::jsonb,
+    witness_summary_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    posture_json         JSONB NOT NULL DEFAULT '{}'::jsonb,
+    proof_sha256         TEXT NOT NULL DEFAULT '',
+    total_cost_usd       DOUBLE PRECISION NOT NULL DEFAULT 0,
+    created_by           TEXT NOT NULL DEFAULT '',
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+    completed_at         TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_audit_orchestration_runs_tenant_time ON audit_orchestration_runs(tenant_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_orchestration_runs_status ON audit_orchestration_runs(tenant_id, status);
+DROP TRIGGER IF EXISTS trg_audit_orchestration_runs_upd ON audit_orchestration_runs;
+CREATE TRIGGER trg_audit_orchestration_runs_upd BEFORE UPDATE ON audit_orchestration_runs
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
 

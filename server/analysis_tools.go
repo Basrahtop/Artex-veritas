@@ -54,10 +54,11 @@ func (s *Server) analysisTools() []actool.CoreTool {
 		s.toolIntelSaveTimeline(),
 		// Tamper-Evident Audit Execution Proof tool
 		s.toolProofGenerateReport(),
-		// Incremental Cache, 3-Trial Benchmarks & Defensive Witness Verification tools
+		// Incremental Cache, 3-Trial Benchmarks, Defensive Witness & Full-Repo Orchestration tools
 		s.toolCachePlanDelta(),
 		s.toolBenchmarkAggregateTrials(),
 		s.toolWitnessVerifyFinding(),
+		s.toolOrchestrateFullRepoAudit(),
 	}
 }
 
@@ -85,6 +86,7 @@ func analysisToolBindings() map[string][]string {
 		"cache_plan_delta":            {"auto", "sast_auditor", "patch_engineer"},
 		"benchmark_aggregate_trials":  {"auto", "sast_auditor"},
 		"witness_verify_finding":      {"sast_auditor", "patch_engineer"},
+		"orchestrate_full_repo_audit": {"auto", "sast_auditor"},
 	}
 }
 

@@ -2449,6 +2449,7 @@ export interface WitnessSummary {
   verified_fixed_count: number;
   patch_ineffective_count: number;
   dismissed_count: number;
+  unverifiable_needs_env_count?: number;
   needs_review_count: number;
   true_positive_rate_pct: number;
 }
@@ -2463,7 +2464,13 @@ export interface WitnessRunRecord {
     test_file_path: string;
     ecosystem: string;
     git_commit_sha?: string;
-    verdict: "CONFIRMED" | "DISMISSED_MITIGATED" | "VERIFIED_FIXED" | "PATCH_INEFFECTIVE" | "NEEDS_REVIEW";
+    verdict:
+      | "CONFIRMED"
+      | "DISMISSED_MITIGATED"
+      | "VERIFIED_FIXED"
+      | "PATCH_INEFFECTIVE"
+      | "UNVERIFIABLE_NEEDS_ENV"
+      | "NEEDS_REVIEW";
     verdict_reason: string;
     base_passed: boolean;
     patch_applied: boolean;
@@ -2474,3 +2481,66 @@ export interface WitnessRunRecord {
   created_by: string;
   created_at: string;
 }
+
+export interface OrchestrationProgress {
+  stage: string;
+  percent: number;
+  shards_completed?: number;
+  shards_total?: number;
+  witness_completed?: number;
+  witness_total?: number;
+  running_cost_usd?: number;
+  message?: string;
+}
+
+export interface ConsensusModelMetrics {
+  model: string;
+  unique_caught: number;
+  recall_pct: number;
+  unanimous_caught: number;
+  exclusive_count: number;
+  missed_count: number;
+  total_cost_usd: number;
+  cost_per_unique_cluster_usd: number;
+}
+
+export interface ConsensusMatrix {
+  models?: string[];
+  total_raw?: number;
+  total_unique?: number;
+  unanimous_count?: number;
+  strong_consensus_count?: number;
+  exclusive_total?: number;
+  overlap_total_unique?: number;
+  filtered_shards_by_model?: Record<string, string[]>;
+  full_repo_metrics?: ConsensusModelMetrics[];
+  overlap_shard_metrics?: ConsensusModelMetrics[];
+}
+
+export interface OrchestrationRunRecord {
+  id: number;
+  run_id: string;
+  project_name: string;
+  repo_source: string;
+  source_type: "local" | "git";
+  repo_dir?: string;
+  git_ref?: string;
+  commit_sha?: string;
+  mode: "incremental" | "benchmark";
+  trial_count: number;
+  witness_all: boolean;
+  models: string[];
+  status: "queued" | "running" | "completed" | "failed";
+  error_text?: string;
+  progress_json?: OrchestrationProgress;
+  consensus_json?: ConsensusMatrix;
+  witness_summary_json?: WitnessSummary;
+  posture_json?: CompliancePostureReport;
+  proof_sha256?: string;
+  total_cost_usd: number;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+  completed_at?: string;
+}
+

@@ -93,10 +93,13 @@ func isAdminOnlyRoute(p string, read bool) bool {
 		"/api/local-gateways",
 		"/api/commands",
 		"/api/analysis/witness",
+		"/api/analysis/orchestrate",
 		"/api/analysis/patch/apply-branch",
 		"/api/v1/analysis/witness",
+		"/api/v1/analysis/orchestrate",
 		"/api/v1/analysis/patches/apply-branch",
 		"/api/v1/security/analysis/witness",
+		"/api/v1/security/analysis/orchestrate",
 		"/api/v1/security/analysis/patches/apply-branch",
 	}
 	for _, pref := range adminPrefixes {
